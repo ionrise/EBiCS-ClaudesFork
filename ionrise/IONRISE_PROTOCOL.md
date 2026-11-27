@@ -194,7 +194,7 @@ Request, 8 bytes:
 | 3 | u8 | control flags (below) |
 | 4 | u16 | speed limit in km/h: 0 = controller's own setting, 0xFFFF = no limit, else the limit (up to 65534) |
 | 6 | u8 | power limit 0–100 % of the controller's current limits (100 = full) |
-| 7 | u8 | reserved, 0 |
+| 7 | u8 | walk assist speed limit in 0.1 km/h while `WALK` is set (60 = 6.0 km/h); 0 = the controller's own walk speed. Older controllers ignore it (it was reserved, 0) |
 
 | Control flag bit | Name | Meaning |
 |---|---|---|

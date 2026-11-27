@@ -166,8 +166,8 @@ def check_settings(s):
     for i in range(1, 6):
         if not 0 <= assist_pct(s[f"assist_{i}"]) <= 100:
             p.append(f"Assist level {i} must be 0 ... 100 %.")
-    if not 5 <= int(s["max_speed"]) <= 70:
-        p.append("Speed limit must be 5 ... 70 km/h.")
+    if not 5 <= int(s["max_speed"]) <= 255:
+        p.append("Speed limit must be 5 ... 254 km/h, or 255 for no limit.")
     for k in ("rotor_offset_angle", "foc_angle_adjust"):
         if not 0 <= int(s[k]) <= 255:
             p.append(f"{FIELD_BY_KEY[k][1]} must be 0 ... 255.")

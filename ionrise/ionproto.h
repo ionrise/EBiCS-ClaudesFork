@@ -90,7 +90,8 @@
 #define ION_TQ_FLAGS         3   /* u8  ION_CF_* */
 #define ION_TQ_SPEED_LIMIT   4   /* u16 km/h, 0 = controller setting, 0xFFFF = no limit */
 #define ION_TQ_POWER_PCT     6   /* u8  power limit 0..100 %, 100 = full */
-#define ION_TQ_RESERVED      7   /* u8  0 */
+#define ION_TQ_WALK_SPEED    7   /* u8  walk assist speed limit 0.1 km/h while ION_CF_WALK, 0 = controller default */
+#define ION_TQ_RESERVED      ION_TQ_WALK_SPEED   /* old name */
 #define ION_TQ_LEN           8
 
 #define ION_CF_LIGHT         (1u << 0)

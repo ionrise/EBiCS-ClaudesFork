@@ -258,7 +258,8 @@ void set_speed_erps_max_to_motor_controller (struc_lcd_configuration_variables *
   if (ui16_display_wheel_perimeter_mm) { f_wheel_perimeter = ((float) ui16_display_wheel_perimeter_mm) * 0.001; }
   f_temp = 3600.0 * f_wheel_perimeter;
   f_temp = ((float) ui32_temp) / f_temp;
-  motor_controller_set_speed_erps_max ((uint16_t) f_temp);
+  if (lcd_configuration_variables->ui8_max_speed == 255) { f_temp = 65535.0; }   // 255 = no speed limit
+  motor_controller_set_speed_erps_max ((f_temp > 65535.0) ? 0xFFFF : (uint16_t) f_temp);
 }
 
 void set_motor_controller_max_current (uint8_t ui8_controller_max_current)

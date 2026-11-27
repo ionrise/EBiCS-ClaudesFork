@@ -314,7 +314,7 @@ static void km_poll (void)
       ui16_mm = (((uint16_t) rx_peek (12)) << 8) | rx_peek (13);
       if ((ui16_mm >= 500) && (ui16_mm <= 3000)) { ui16_display_wheel_perimeter_mm = ui16_mm; }
       ui8_level = rx_peek (11);                       // speed limit (km/h)
-      if ((ui8_level >= 5) && (ui8_level <= 70)) { lcd_configuration_variables.ui8_max_speed = ui8_level; }
+      if (ui8_level >= 5) { lcd_configuration_variables.ui8_max_speed = ui8_level; }   // 255 = no limit
       km_answer (0x53, rx_peek (9));
     }
   }
@@ -417,7 +417,7 @@ static void set_wheel_mm (uint16_t ui16_mm)
 
 static void set_max_speed (uint8_t ui8_kmh)
 {
-  if ((ui8_kmh >= 5) && (ui8_kmh <= 70)) { lcd_configuration_variables.ui8_max_speed = ui8_kmh; }
+  if (ui8_kmh >= 5) { lcd_configuration_variables.ui8_max_speed = ui8_kmh; }   // 255 = no limit
 }
 
 static uint8_t xor_sum (uint8_t ui8_from, uint8_t ui8_n) // XOR of rx bytes from ... from + n - 1
@@ -824,6 +824,7 @@ void ionc_port_control (const uint8_t *req)
   ui8_ion_assist = ui8_ion_stop ? 0 : req[ION_TQ_ASSIST];
   lcd_configuration_variables.ui8_assist_level = req[ION_TQ_LEVEL]; // information (the demand is what counts)
   if (ui16_limit == 0) { ui16_limit = kt_settings.ui8_default_max_speed; }
+  // 5 ... 254 km/h; 255 and above (up to 0xFFFF = no limit) = no limit
   lcd_configuration_variables.ui8_max_speed = (ui16_limit > 255) ? 255 : (uint8_t) ui16_limit;
   ui8_display_power_pct = (ui8_pct > 100) ? 100 : ui8_pct;
   ui8_display_no_throttle = (req[ION_TQ_FLAGS] & ION_CF_NO_THROTTLE) ? 1 : 0;

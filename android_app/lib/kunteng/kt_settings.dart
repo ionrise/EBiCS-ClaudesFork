@@ -322,7 +322,7 @@ class KtSettings {
     for (var n = 1; n <= 5; n++) {
       if (i('assist_$n') < 0 || i('assist_$n') > 100) p.add('Assist level $n must be 0 ... 100 %.');
     }
-    if (i('max_speed') < 5 || i('max_speed') > 70) p.add('Speed limit must be 5 ... 70 km/h.');
+    if (i('max_speed') < 5 || i('max_speed') > 255) p.add('Speed limit must be 5 ... 254 km/h, or 255 for no limit.');
     for (final k in ['rotor_offset_angle', 'foc_angle_adjust']) {
       if (i(k) < 0 || i(k) > 255) p.add('${ktFields.firstWhere((f) => f.key == k).label} must be 0 ... 255.');
     }

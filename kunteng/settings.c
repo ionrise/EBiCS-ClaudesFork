@@ -121,7 +121,7 @@ static uint8_t load_block (void)
   kt_settings.ui8_foc_angle_adjust = read_eeprom (17);
   kt_settings.ui8_erps_interpolation = read_eeprom (18);
   ui8_p = read_eeprom (19);
-  if ((ui8_p >= 5) && (ui8_p <= 70)) { kt_settings.ui8_default_max_speed = ui8_p; }
+  if (ui8_p >= 5) { kt_settings.ui8_default_max_speed = ui8_p; }   // 5 ... 254 km/h, 255 = no limit
   ui8_p = read_eeprom (20);
   if (ui8_p <= 0x1e) { kt_settings.ui8_default_wheel_size = ui8_p; }
   kt_settings.ui8_controller_type = read_eeprom (21);
