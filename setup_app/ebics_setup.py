@@ -61,6 +61,33 @@ class LogBox(ttk.Frame):
         self.text.configure(yscrollcommand=sb.set)
         self.text.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        # colours for the dark background: errors red, warnings amber, success green, steps blue, details dim
+        self.text.tag_configure("error", foreground="#ff6b6b", font=("Consolas", 9, "bold"))
+        self.text.tag_configure("warn", foreground="#f2b84b")
+        self.text.tag_configure("ok", foreground="#56d364", font=("Consolas", 9, "bold"))
+        self.text.tag_configure("step", foreground="#6cb6ff", font=("Consolas", 9, "bold"))
+        self.text.tag_configure("dim", foreground="#7d8590")
+
+    OK_WORDS = ("compiled ok", "installed and verified", "firmware built", "settings written", "option bytes ok",
+                "measured", "saved", "done", "success", "mohm", "✔")
+
+    @classmethod
+    def kind(cls, line):
+        """Colour of a log line: error, warn, ok, step, dim or None (normal)."""
+        low = line.strip().lower()
+        if not low:
+            return None
+        if low.startswith(("error", "✖")) or " error" in low or "failed" in low or "error:" in low:
+            return "error"
+        if "warning" in low or low.startswith("!") or "switch the controller off" in low or "check the" in low:
+            return "warn"
+        if low.startswith(("---", "===")):
+            return "step"
+        if any(w in low for w in cls.OK_WORDS):
+            return "ok"
+        if line.startswith(("  ", "\t")) or low.endswith("...") or "written" in low or "%" in low:
+            return "dim"
+        return None
 
     def clear(self):
         self.text.configure(state="normal")
@@ -69,7 +96,8 @@ class LogBox(ttk.Frame):
 
     def add(self, line):
         self.text.configure(state="normal")
-        self.text.insert("end", line + "\n")
+        tag = self.kind(line)
+        self.text.insert("end", line + "\n", (tag,) if tag else ())
         self.text.see("end")
         self.text.configure(state="disabled")
 

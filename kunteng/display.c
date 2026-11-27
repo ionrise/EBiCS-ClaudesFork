@@ -692,8 +692,10 @@ static void vesc_poll (void)
     case COMM_SET_CURRENT:
     if (ui8_len >= 5)
     {
-      i32_ma = (((int32_t) rx_peek (3)) << 24) | (((int32_t) rx_peek (4)) << 16) | (((uint16_t) rx_peek (5)) << 8) | rx_peek (6);
-      if (i32_ma < 0) { i32_ma = 0; }                      // no regen over VESC commands
+      // no regen over VESC commands: a negative current (sign bit of the first byte) is 0. Testing i32_ma < 0
+      // did not work: SDCC takes (int32_t) byte << 24 as never negative, so -5 A became the 60 A maximum
+      if (rx_peek (3) & 0x80) { i32_ma = 0; }
+      else { i32_ma = (((int32_t) rx_peek (3)) << 24) | (((int32_t) rx_peek (4)) << 16) | (((uint16_t) rx_peek (5)) << 8) | rx_peek (6); }
       if (i32_ma > 60000) { i32_ma = 60000; }
       ui16_vesc_current_10b = (uint16_t) (i32_ma / 125);   // ebike_app limits it to the motor current
       ui8_vesc_timeout = VESC_TIMEOUT;

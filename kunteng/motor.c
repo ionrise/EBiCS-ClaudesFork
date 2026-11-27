@@ -1439,9 +1439,8 @@ uint16_t motor_speed_controller (void)
   // even 30 erps below the limit (slow approach, then overshoot)
   if (i16_error >= 0) { return PWM_DUTY_MAX; }
 
-  i16_output = i16_error * MOTOR_SPEED_CONTROLLER_KP;
-  if (i16_output > MOTOR_SPEED_CONTROLLER_OUTPUT_MAX) i16_output = MOTOR_SPEED_CONTROLLER_OUTPUT_MAX;
-  else if (i16_output < (-MOTOR_SPEED_CONTROLLER_OUTPUT_MAX)) i16_output = -MOTOR_SPEED_CONTROLLER_OUTPUT_MAX;
+  i16_output = i16_error * MOTOR_SPEED_CONTROLLER_KP; // negative here (over the limit)
+  if (i16_output < (-MOTOR_SPEED_CONTROLLER_OUTPUT_MAX)) i16_output = -MOTOR_SPEED_CONTROLLER_OUTPUT_MAX;
   i16_output >>= 4; // MOTOR_SPEED_CONTROLLER_KP is x32, and the duty cycle has 2x the steps now
 
   i16_output = (int16_t) ui16_duty_cycle + i16_output;
@@ -1556,21 +1555,21 @@ void do_motor_state_machine (void)
 
   ui16_motor_speed_erps = ui16_motor_get_motor_speed_erps ();
 
-  switch (ui8_motor_state)
+  // if / else instead of a switch: SDCC warned about its jump table ("conditional flow changed by optimizer")
+  if (ui8_motor_state == MOTOR_STATE_STOP)
   {
-    case MOTOR_STATE_STOP:
-    if ((ui16_motor_speed_erps < 5) && (!ebike_app_is_throttle_released ()))
+    if (ui16_motor_speed_erps > 4)
+    {
+      ui8_motor_state = MOTOR_STATE_RUNNING;
+    }
+    else if (!ebike_app_is_throttle_released ())
     {
       ui8_motor_startup_counter = 0;
       ui8_motor_state = MOTOR_STATE_STARTUP;
     }
-    else if (ui16_motor_speed_erps > 4)
-    {
-      ui8_motor_state = MOTOR_STATE_RUNNING;
-    }
-    break;
-
-    case MOTOR_STATE_STARTUP:
+  }
+  else if (ui8_motor_state == MOTOR_STATE_STARTUP)
+  {
     if (ui8_motor_startup_counter++ > 19) // 20 * 100ms; 2 seconds max time
     {
       motor_controller_set_state (MOTOR_CONTROLLER_STATE_MOTOR_BLOCKED);
@@ -1579,18 +1578,14 @@ void do_motor_state_machine (void)
       ui8_motor_state = MOTOR_STATE_COOL;
       ui8_motor_startup_counter = 0;
     }
-
     if (ui16_motor_speed_erps > 4)
     {
       ui8_motor_state = MOTOR_STATE_RUNNING;
     }
-    break;
-
-    case MOTOR_STATE_RUNNING:
-    break;
-
+  }
+  else if (ui8_motor_state == MOTOR_STATE_COOL)
+  {
     // wait for the power mosfets cool down and for user release the throttle
-    case MOTOR_STATE_COOL:
     if (ui8_motor_startup_counter++ > 10) // 1 second timeout
     {
       ui8_motor_startup_counter = 11;
@@ -1603,7 +1598,6 @@ void do_motor_state_machine (void)
         ui8_motor_state = MOTOR_STATE_STOP;
       }
     }
-    break;
   }
 }
 

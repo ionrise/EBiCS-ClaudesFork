@@ -695,25 +695,25 @@ int main(void)
 	if(!i16_int_Temp_V25)i16_int_Temp_V25=INT_TEMP_25 ? INT_TEMP_25 : INT_TEMP_V25_TYPICAL; //not calibrated: main.h value, else the datasheet typical (was 0 = about -300 deg C shown)
 
 #if (!USE_FIX_POSITIONS)
-	uint16_t ui16_hall_order_status = EE_ReadVariable(EEPROM_POS_HALL_ORDER, (uint16_t*)&i16_hall_order);
+	uint16_t ui16_hall_order_status = EE_ReadVariable(EEPROM_POS_HALL_ORDER, (int16_t*)&i16_hall_order);
 	// set varaiables to value from emulated EEPROM only if valid
 	if(ui16_hall_order_status==0) { //0 = variable found in EEPROM
 		ui8_hall_calibrated=1;
-		int16_t temp;
 		//hall edge angles (a loop over a table: 6 copies of the same code were ~60 bytes more, the sensorless
 		//build with the Kunteng display was full)
 #ifndef SENSORLESS //not used without hall sensors
+		int16_t temp;
 		static const uint16_t ui16_hall_ee[6] = {EEPROM_POS_HALL_45, EEPROM_POS_HALL_51, EEPROM_POS_HALL_13,
 				EEPROM_POS_HALL_32, EEPROM_POS_HALL_26, EEPROM_POS_HALL_64};
 		q31_t * const q31_hall_dst[6] = {&Hall_45, &Hall_51, &Hall_13, &Hall_32, &Hall_26, &Hall_64};
 		for (i = 0; i < 6; i++) {
-			EE_ReadVariable(ui16_hall_ee[i], (uint16_t *) &temp);
+			EE_ReadVariable(ui16_hall_ee[i], &temp);
 			*q31_hall_dst[i] = temp<<16;
 			HAL_IWDG_Refresh(&hiwdg);
 		}
 #endif
 
-		if(EE_ReadVariable(EEPROM_POS_KV, (uint16_t*)&ui32_KV)==0 && ui32_KV>0) ui8_kv_valid=1;
+		if(EE_ReadVariable(EEPROM_POS_KV, (int16_t*)&ui32_KV)==0 && ui32_KV>0) ui8_kv_valid=1;
 		if(ui32_KV<=0)ui32_KV=111;
 		HAL_IWDG_Refresh(&hiwdg);
 
