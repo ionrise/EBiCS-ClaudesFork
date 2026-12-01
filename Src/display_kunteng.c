@@ -97,18 +97,23 @@ if (!HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)) { ui8_moving_indication |= (1
   //if (pas_is_set ()) { ui8_moving_indication |= (1 << 4); }
 
 
-  // calc battery pack state of charge (SOC)
+  // battery bars (16 = 4 bars ... 4 = 1 bar, 3 = empty, 1 = empty blinking) from the battery voltage in mV and
+  // the levels of the settings (mV x 10), 0.5 V hysteresis, only while little current flows (no voltage sag).
+  // ui32_battery_volts was never updated (always 36) and the levels were cut to 16 bits: the display always
+  // showed an empty, blinking battery.
+  ui32_battery_volts = (uint32_t) MS_U->Voltage * CAL_V;
   if(MS_U->Battery_Current<500){
-			  if (ui32_battery_volts > ((uint16_t) RS.battery_level[3]+5000)/250) { ui8_battery_soc = 16; } // 4 bars | full
-			 	else if ((ui32_battery_volts > ((uint16_t) RS.battery_level[3])/250)&&(ui8_battery_soc != 12)) { ui8_battery_soc = 16; } // 4 bars buffer zone
-			 	else if (ui32_battery_volts > ((uint16_t) RS.battery_level[2]+5000)/250) { ui8_battery_soc = 12; } // 3 bars
-			 	else if ((ui32_battery_volts > ((uint16_t) RS.battery_level[2])/250)&&(ui8_battery_soc != 8)) { ui8_battery_soc = 12; } // 3 bars buffer zone
-			 	else if (ui32_battery_volts > ((uint16_t) RS.battery_level[1]+5000)/250) { ui8_battery_soc = 8; } // 2 bars
-			 	else if ((ui32_battery_volts > ((uint16_t) RS.battery_level[1])/250)&&(ui8_battery_soc != 4)) { ui8_battery_soc = 8; } // 2 bars buffer zone
-			 	else if (ui32_battery_volts > ((uint16_t) RS.battery_level[0])/250) { ui8_battery_soc = 4; } // 1 bar
-			 	else if (ui32_battery_volts > ((uint16_t) BATTERY_LEVEL_0/250)) { ui8_battery_soc = 3; } // empty
-			 	else  ui8_battery_soc = 1;  // below empty level
-	  }
+	  uint32_t l1 = RS.battery_level[1] / 10, l2 = RS.battery_level[2] / 10, l3 = RS.battery_level[3] / 10;
+	  if (ui32_battery_volts > l3 + 500) ui8_battery_soc = 16;                                   // 4 bars
+	  else if (ui32_battery_volts > l3 && ui8_battery_soc != 12) ui8_battery_soc = 16;          // 4 bars, hysteresis
+	  else if (ui32_battery_volts > l2 + 500) ui8_battery_soc = 12;                              // 3 bars
+	  else if (ui32_battery_volts > l2 && ui8_battery_soc != 8) ui8_battery_soc = 12;
+	  else if (ui32_battery_volts > l1 + 500) ui8_battery_soc = 8;                               // 2 bars
+	  else if (ui32_battery_volts > l1 && ui8_battery_soc != 4) ui8_battery_soc = 8;
+	  else if (ui32_battery_volts > (uint32_t) RS.battery_level[0] / 10) ui8_battery_soc = 4;    // 1 bar
+	  else if (ui32_battery_volts > (uint32_t) RS.battery_voltage_min) ui8_battery_soc = 3;     // empty
+	  else ui8_battery_soc = 1;                                                                  // below the cutoff
+  }
   //ui16_wheel_period_ms = (MS_U->Speed*RS.pulses_per_revolution)>>3; //for External speedsensor
   ui16_wheel_period_ms= ((MS_U->Speed)*6*(ui8_gear_ratio/2)/500);
   //ui16_wheel_period_ms= ((MS_U->Speed)*6*RS.gear_ratio/500); //*6 because 6 hall interrupts per revolution, /500 because of 500 kHz timer setting

@@ -218,6 +218,13 @@ class Stm32F1 {
     checkWritable(flashBase, image.length);
     progress?.call('Stopping the controller', 0);
     await resetHalt();
+    if (await writeProtected()) {
+      // new Lishui controllers: the factory UART bootloader write protects the first 4 KB, erasing would fail
+      progress?.call('Removing the write protection', 0);
+      await clearWriteProtection();
+      await resetHalt(); // the option bytes are loaded at reset
+      if (await writeProtected()) throw StLinkException('the flash is still write protected');
+    }
     await _unlockFlash();
     final pages = (image.length + pageSize - 1) ~/ pageSize;
     try {
@@ -271,19 +278,36 @@ class Stm32F1 {
     }
   }
 
-  // ------------------------------------------------------------------ read-out protection
+  // ------------------------------------------------------------------ write / read-out protection
+
+  /// true if any flash sector is write protected (FLASH_WRPR bit 0 = protected)
+  Future<bool> writeProtected() async => (await st.read32(_wrpr)) != 0xFFFFFFFF;
+
+  /// Removes the write protection, keeps RDP unprotected: the option bytes are rewritten, the flash stays
+  /// (only a change of the read-out protection erases it). Active after the next reset.
+  Future<void> clearWriteProtection({void Function(String)? log}) async {
+    if (await readProtected()) throw StLinkException('the chip is read protected - unlock it first');
+    await _unlockFlash();
+    await _writeOptionBytes(log);
+  }
 
   /// Removes the read-out protection (RDP = 0xA5). The chip then erases its whole flash by itself
   /// (original firmware gone, cannot be undone). The new state is active after a power cycle.
   Future<void> removeReadProtection({void Function(String)? log}) async {
     log?.call('stopping the core');
     await resetHalt();
-    log?.call('unlocking the flash controller');
+    log?.call('unlocking the flash controller (removing the read protection erases the whole flash)');
     await _unlockFlash();
+    await _writeOptionBytes(log);
+    log?.call('Power cycle the controller now.');
+  }
+
+  /// Option bytes = RDP unprotected (0xA5), software watchdog, no write protection. FPEC unlocked by the caller.
+  Future<void> _writeOptionBytes(void Function(String)? log) async {
     await st.write32(_optkeyr, _key1);
     await st.write32(_optkeyr, _key2);
     if ((await st.read32(_cr)) & _crOptWre == 0) throw StLinkException('could not unlock the option bytes');
-    log?.call('erasing the option bytes (this also erases the whole flash)');
+    log?.call('erasing the option bytes');
     await st.write32(_cr, _crOptEr | _crOptWre);
     await st.write32(_cr, _crOptEr | _crStrt | _crOptWre);
     var sr = await _waitBusy(const Duration(seconds: 10));
@@ -307,7 +331,7 @@ class Stm32F1 {
     }
     sr = await st.read32(_sr);
     final wrpr = await st.read32(_wrpr);
-    log?.call('done (SR 0x${sr.toRadixString(16)}, WRPR 0x${wrpr.toRadixString(16)}). Power cycle the controller now.');
+    log?.call('done (SR 0x${sr.toRadixString(16)}, WRPR 0x${wrpr.toRadixString(16)})');
   }
 }
 

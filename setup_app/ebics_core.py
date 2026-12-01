@@ -693,6 +693,8 @@ class StLink:
     def flash(self, hexfile, log=None):
         if self.cli:
             rc, out = self._cube(["-c", "port=SWD", "-w", str(hexfile), "-v", "-rst"], timeout=180, log=log)
+            if rc != 0 and "erase" in out.lower() and self.clear_write_protection(log):
+                rc, out = self._cube(["-c", "port=SWD", "-w", str(hexfile), "-v", "-rst"], timeout=180, log=log)
             return rc == 0
         if self.old_cli:
             with self.lock:
@@ -701,6 +703,25 @@ class StLink:
         if log:
             log("ERROR: neither STM32CubeProgrammer nor ST-LINK Utility found")
         return False
+
+    def clear_write_protection(self, log=None):
+        """New Lishui controllers come with the first 4 KB write protected (the factory UART bootloader protects
+        itself): erasing fails. Switches the protected sectors (WRPn = 0) back to unprotected. Read-out protection
+        stays off, so this erases nothing. Returns True if something was cleared."""
+        rc, out = self._cube(["-c", "port=SWD", "mode=UR", "-ob", "displ"], timeout=60)
+        bits = re.findall(r"^\s*(WRP\d+)\s*:\s*0x0\b", out, re.M)
+        if rc != 0 or not bits:
+            return False
+        if log:
+            log("the flash is write protected (%s, factory bootloader): removing the protection ..." % ", ".join(bits))
+        rc, out = self._cube(["-c", "port=SWD", "mode=UR", "-ob"] + ["%s=1" % b for b in bits], timeout=60)
+        if rc != 0 or "successfully" not in out:
+            if log:
+                log("ERROR: removing the write protection failed")
+            return False
+        if log:
+            log("write protection removed, installing again ...")
+        return True
 
     def read(self, regions):
         """regions: list of (address, size). Returns {address: byte} or None if no connection."""

@@ -107,6 +107,18 @@ void main() {
     expect(log.last, contains('Power cycle'));
   });
 
+  test('write protected first 4 KB (new Lishui controller) is removed, the image installs', () async {
+    final (t, chip) = await connect();
+    t.optionBytes.setAll(0, [0xA5, 0x5A, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFE, 0x01]); // WRP0 bit 0 = pages 0-3
+    t.wrpr = 0xFFFFFFFE;
+    expect(await chip.writeProtected(), isTrue);
+    final image = Uint8List.fromList(List.generate(6000, (i) => i & 0xFF));
+    await chip.writeImage(image);
+    expect(await chip.writeProtected(), isFalse);
+    expect(t.flash.sublist(0, 6000), image);
+    expect(t.optionBytes.sublist(0, 2), [0xA5, 0x5A]); // read protection still off
+  });
+
   test('loader is not started with zero half-words', () async {
     final (t, chip) = await connect();
     await chip.resetHalt();

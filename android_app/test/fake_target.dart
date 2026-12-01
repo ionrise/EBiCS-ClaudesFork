@@ -16,6 +16,7 @@ class FakeTarget implements UsbTransport {
   final erasedPages = <int>[];
   final programmedRanges = <(int, int)>[];
   bool rdp = false;
+  int wrpr = 0xFFFFFFFF; // FLASH_WRPR: bit n = 0 -> pages 4n ... 4n+3 write protected (loaded at reset)
   bool halted = false;
   bool flashLocked = true;
   bool optUnlocked = false;
@@ -151,7 +152,7 @@ class FakeTarget implements UsbTransport {
         0x40022010 => cr | (flashLocked ? 0x80 : 0) | (optUnlocked ? 0x200 : 0),
         0x4002200C => sr,
         0x4002201C => rdp ? 0x2 : 0,
-        0x40022020 => 0xFFFFFFFF,
+        0x40022020 => wrpr,
         _ => (a >= sramBase && a < sramBase + sramSize) || (a >= flashBase && a < flashBase + flashSize)
             ? _readByte(a) | (_readByte(a + 1) << 8) | (_readByte(a + 2) << 16) | (_readByte(a + 3) << 24)
             : 0,
@@ -180,6 +181,7 @@ class FakeTarget implements UsbTransport {
           optUnlocked = false;
           cr = 0;
           regs[15] = 0x08000000;
+          _loadWrp();
         }
       case 0xE0042004:
         dbgmcuCr = v;
@@ -215,6 +217,10 @@ class FakeTarget implements UsbTransport {
         if (v & 0x40 != 0) {
           if (v & 0x2 != 0) {
             final page = (ar - flashBase) ~/ 1024;
+            if (wrpr & (1 << (page ~/ 4)) == 0) {
+              sr |= 0x10; // WRPRTERR
+              return;
+            }
             erasedPages.add(page);
             flash.fillRange(page * 1024, page * 1024 + 1024, 0xFF);
             sr |= 0x20;
@@ -259,9 +265,18 @@ class FakeTarget implements UsbTransport {
     regs[2] = n;
   }
 
+  /// WRP from the option bytes WRP0 ... WRP3 (offsets 8, 10, 12, 14), as at a reset
+  void _loadWrp() {
+    wrpr = 0;
+    for (var i = 0; i < 4; i++) {
+      wrpr |= optionBytes[8 + 2 * i] << (8 * i);
+    }
+  }
+
   /// RDP state after a power cycle
   void powerCycle() {
     rdp = optionBytes[0] != 0xA5;
+    _loadWrp();
     halted = false;
   }
 }
