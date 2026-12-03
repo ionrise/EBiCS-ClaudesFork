@@ -14,6 +14,7 @@
 #include "main.h"
 #include "stm32f1xx_hal.h"
 #include <arm_math.h>
+#include "FOC.h"
 
 #ifdef SENSORLESS
 
@@ -158,8 +159,8 @@ void sensorless_reset(void)
 static void change_frame(q31_t d, q31_t q, q31_t from, q31_t to, q31_t *d_new, q31_t *q_new)
 {
 	q31_t s1, c1, s2, c2;
-	arm_sin_cos_q31(from, &s1, &c1);
-	arm_sin_cos_q31(to, &s2, &c2);
+	sin_cos_q31(from, &s1, &c1);
+	sin_cos_q31(to, &s2, &c2);
 	long long a = (((long long)d * c1) >> 31) + (((long long)q * s1) >> 31);
 	long long b = (((long long)q * c1) >> 31) - (((long long)d * s1) >> 31);
 	*d_new = (q31_t)(((a * c2) >> 31) - ((b * s2) >> 31));
@@ -270,7 +271,7 @@ void sensorless_observe(q31_t u_alpha, q31_t u_beta, q31_t i_alpha, q31_t i_beta
 
 void sensorless_slow(void)
 {
-	arm_sin_cos_q31(FILTER_DELAY / (q31_erps_filtered + 1), &sin_delay, &cos_delay);
+	sin_cos_q31(FILTER_DELAY / (q31_erps_filtered + 1), &sin_delay, &cos_delay);
 }
 
 #endif // SENSORLESS

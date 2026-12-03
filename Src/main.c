@@ -54,6 +54,7 @@
 #include "FOC.h"
 #include "config.h"
 #include "eeprom.h"
+#include "diag.h"
 
 
 #if (DISPLAY_TYPE & DISPLAY_TYPE_KINGMETER)
@@ -214,11 +215,11 @@ q31_t tic_array[6];
 //Rotor angle scaled from degree to q31 for arm_math. -180Â°-->-2^31, 0Â°-->0, +180Â°-->+2^31
 const q31_t deg_30 = 357913941;
 // angles for 120� setup
-q31_t Hall_13 = 0;
+__attribute__((used)) q31_t Hall_13 = 0;   // used: the setup apps read the hall angles over SWD, keep them with LTO
 // autodetect: edge angles of the forward and backward sweep (order 45, 51, 13, 32, 26, 64), their average,
 // and the largest forward/backward difference in degrees (read by the setup apps)
-q31_t q31_hall_fwd[6];
-q31_t q31_hall_bwd[6];
+__attribute__((used)) q31_t q31_hall_fwd[6];
+__attribute__((used)) q31_t q31_hall_bwd[6];
 q31_t q31_hall_avg[6];
 volatile uint8_t ui8_setup_halls_found_bwd = 0;
 volatile uint8_t ui8_setup_hall_spread = 0;
@@ -233,11 +234,11 @@ static int32_t i32_fw_step16 = 0;
 static int32_t i32_fw_u_start = 0;
 static int32_t i32_u_demand16 = 0;
 static int8_t i8_direction_fwd = 1;
-q31_t Hall_32 = 0;
-q31_t Hall_26 = 0;
-q31_t Hall_64 = 0;
-q31_t Hall_51 = 0;
-q31_t Hall_45 = 0;
+__attribute__((used)) q31_t Hall_32 = 0;
+__attribute__((used)) q31_t Hall_26 = 0;
+__attribute__((used)) q31_t Hall_64 = 0;
+__attribute__((used)) q31_t Hall_51 = 0;
+__attribute__((used)) q31_t Hall_45 = 0;
 // angles for 60� setup
 q31_t Hall_46 = 0;
 q31_t Hall_67 = 0;
@@ -264,8 +265,11 @@ uint16_t VirtAddVarTab[NB_OF_VAR] = { 	EEPROM_POS_HALL_ORDER,
 		EEPROM_KT_B8_B9,
 		EEPROM_KT_B1_B10,
 		EEPROM_INT_TEMP_V25,
+		EEPROM_OBS_L,
+		EEPROM_OBS_R,
+		EEPROM_OBS_FLUX,
 		EEPROM_HALL_60
-}; //all NB_OF_VAR (15) entries, otherwise variables are dropped when the EEPROM page is full
+}; //all NB_OF_VAR (18) entries, otherwise variables are dropped when the EEPROM page is full
 
 // Setup mailbox: the EBiCS Setup app writes/reads these over the ST-Link (SWD) while the controller runs.
 // No UART or debug display is needed for hall/KV calibration.
@@ -281,6 +285,10 @@ volatile uint16_t ui16_ticks_since_hall = 65535; // 8 kHz ticks since the last h
 volatile uint8_t ui8_hall_edges = 0;          // hall edges since the motor started turning (reset after 125 ms standstill)
 volatile uint8_t ui8_overcurrent = 0;         // 1 = software overcurrent trip, PWM off until the request is released
 volatile uint8_t ui8_oc_trips = 0;            // number of trips since power on (3 = stays off until restart)
+__attribute__((used)) volatile uint8_t ui8_throttle_fault = 0;  // 1 = throttle reading far above full throttle (short to 5 V, broken ground): ignored
+__attribute__((used)) volatile uint8_t ui8_limit_flags = 0;     // why the current is reduced right now: LIM_* (diag.h), IONRISE status bits
+__attribute__((used)) volatile uint8_t ui8_int_temp_calibrated = 0; // controller (MCU) temperature calibrated: its derating is active
+__attribute__((used)) volatile uint8_t ui8_obs_measured = 0;   // sensorless: observer values from a motor detect (EEPROM) in use
 volatile uint8_t ui8_stall_limited = 0;       // 1 = current limited because the motor does not turn
 int16_t i16_oc_limit = 1950;                  // phase current trip level in ADC counts
 static uint8_t ui8_oc_count = 0;
@@ -389,7 +397,7 @@ static void set_inj_channel(char state);
 void get_standstill_position();
 void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta);
 static void play_melody(void);
-#if defined(SENSORLESS) && defined(PARAM_ID)
+#ifdef SENSORLESS
 static void pid_measure(void);
 extern volatile uint8_t ui8_pid_rotate;
 extern volatile int32_t i32_pid_step;
@@ -419,6 +427,8 @@ int16_t external_tics_to_speedx100 (uint32_t tics);
 int main(void)
 {
 	/* USER CODE BEGIN 1 */
+	diag_stack_paint();
+	uint32_t ui32_reset_csr = RCC->CSR;   //reset cause for the fault log (init_watchdog clears the flags)
 
 
 
@@ -428,6 +438,7 @@ int main(void)
 
 	/* Reset of all peripherals, Initializes the Flash interface and the Systick. */
 	HAL_Init();
+	diag_init((ui32_reset_csr & RCC_CSR_IWDGRSTF) ? 1 : (ui32_reset_csr & RCC_CSR_SFTRSTF) ? 2 : 0);
 
 	/* USER CODE BEGIN Init */
 
@@ -692,7 +703,26 @@ int main(void)
 	}
 	//read internal temp calibration from emulated EEPROM
 	EE_ReadVariable(EEPROM_INT_TEMP_V25, &i16_int_Temp_V25);
+	if(i16_int_Temp_V25 || INT_TEMP_25) ui8_int_temp_calibrated = 1;
+	else if(!ui8_watchdog_reset){
+		//never calibrated: the first start after flashing is on the bench, the controller at room temperature. The reading
+		//is taken as 25 deg C and stored (the chips spread +-15 deg C), from then on the controller derating works.
+		int32_t i32_sum = 0, i32_n = 0;
+		uint32_t ui32_t0 = HAL_GetTick();
+		while(i32_n < 32 && HAL_GetTick() - ui32_t0 < 500){
+			HAL_IWDG_Refresh(&hiwdg);
+			if(ui8_adc_regular_flag){ ui8_adc_regular_flag = 0; i32_sum += adcData[7]; i32_n++; }
+		}
+		if(i32_n == 32){
+			i16_int_Temp_V25 = i32_sum >> 5;
+			HAL_FLASH_Unlock();
+			EE_WriteVariable(EEPROM_INT_TEMP_V25, i16_int_Temp_V25);
+			HAL_FLASH_Lock();
+			ui8_int_temp_calibrated = 1;
+		}
+	}
 	if(!i16_int_Temp_V25)i16_int_Temp_V25=INT_TEMP_25 ? INT_TEMP_25 : INT_TEMP_V25_TYPICAL; //not calibrated: main.h value, else the datasheet typical (was 0 = about -300 deg C shown)
+	ui32_int_Temp_cumulated = (uint32_t) i16_int_Temp_V25 << 5;   //start the filter at the calibration value, not at the typical
 
 #if (!USE_FIX_POSITIONS)
 	uint16_t ui16_hall_order_status = EE_ReadVariable(EEPROM_POS_HALL_ORDER, (int16_t*)&i16_hall_order);
@@ -721,6 +751,18 @@ int main(void)
 
 #else
 	EE_ReadVariable(EEPROM_HALL_60, &i16_60deg_Hall_flag);
+#ifdef SENSORLESS
+	//observer values of the last motor detect (pid_measure) replace those of the settings block, unless the display
+	//has just handed over a block (it reads the measured values back after a detect and keeps them in its profile)
+	{
+		int16_t l = 0, r = 0, f = 0;
+		if (ui8_settings_source != 3 && !EE_ReadVariable(EEPROM_OBS_L, &l) && !EE_ReadVariable(EEPROM_OBS_R, &r) &&
+				!EE_ReadVariable(EEPROM_OBS_FLUX, &f) && l > 0 && r > 0 && f > 0) {
+			RS.obs_inductance = l; RS.obs_resistance = r; RS.obs_flux_linkage = f;
+			ui8_obs_measured = 1;
+		}
+	}
+#endif
 
 	i16_hall_order = HALL_ORDER;
 	ui32_KV = KV;
@@ -760,7 +802,55 @@ int main(void)
 	/* USER CODE BEGIN WHILE */
 	while (1)
 	{
+		//compiler barrier: every pass reads the variables of the interrupts and the DMA buffers of the displays again.
+		//With LTO the display and HAL functions are inlined here and would otherwise no longer act as one.
+		__asm volatile ("" ::: "memory");
 		HAL_IWDG_Refresh(&hiwdg);
+
+		//diagnostics: scope commands, stack use, events on the rising edge of each condition, extremes
+		diag_poll();
+		{
+			static uint8_t ui8_ev_old = 0;
+			uint32_t ui32_mv = MS.Voltage * CAL_V;
+			uint8_t ev = 0;
+			if (ui8_overcurrent) ev |= 1;
+			if (ui8_stall_limited) ev |= 2;
+			if (ui32_mv < (uint32_t) RS.battery_voltage_min && HAL_GetTick() > 2000) ev |= 4;
+			if (ui8_throttle_fault) ev |= 8;
+			if (ui8_motor_temp_sensor_ok && MS.Temperature >= RS.motor_temp_threshold) ev |= 16;
+			if (ui8_int_temp_calibrated && MS.int_Temperature >= CONTROLLER_TEMPERATURE_THRESHOLD) ev |= 32;
+			if (ui8_phase_fault) ev |= 64;
+#ifdef SENSORLESS
+			static uint8_t ui8_sl_old = 0;
+			if (ui8_sl_old && !ui8_sensorless_running && MS.i_q_setpoint && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+				diag_event(DIAG_EV_SENSORLESS_LOST, (int16_t) (uint32_SPEEDx100_cumulated >> SPEEDFILTER));
+				scope_trigger(DIAG_EV_SENSORLESS_LOST);
+			}
+			ui8_sl_old = ui8_sensorless_running;
+#endif
+			uint8_t up = ev & ~ui8_ev_old;
+			if (up & 1) diag_event(DIAG_EV_OVERCURRENT, ui8_oc_trips);
+			if (up & 2) { diag_event(DIAG_EV_STALL, (int16_t) MS.i_q_setpoint); scope_trigger(DIAG_EV_STALL); }
+			if (up & 4) diag_event(DIAG_EV_UNDERVOLTAGE, (int16_t) (ui32_mv / 100));
+			if (up & 8) { diag_event(DIAG_EV_THROTTLE, (int16_t) ui16_throttle); scope_trigger(DIAG_EV_THROTTLE); }
+			if (up & 16) diag_event(DIAG_EV_MOTOR_TEMP, MS.Temperature);
+			if (up & 32) diag_event(DIAG_EV_CTRL_TEMP, MS.int_Temperature);
+			if (up & 64) diag_event(DIAG_EV_PHASE, ui8_phase_fault);
+			ui8_ev_old = ev;
+
+			if (HAL_GetTick() > 2000) {   //after the start up (filters settled)
+				int32_t i32_ma = MS.Battery_Current, i32_iq = MS.i_q < 0 ? -MS.i_q : MS.i_q;
+				uint32_t ui32_v = uint32_SPEEDx100_cumulated >> SPEEDFILTER;
+				if (i32_ma > diag_max.batt_ma_max) diag_max.batt_ma_max = i32_ma;
+				if (i32_ma < diag_max.batt_ma_regen) diag_max.batt_ma_regen = i32_ma;
+				if (i32_iq > diag_max.iq_max) diag_max.iq_max = i32_iq;
+				if (ui32_mv < diag_max.mv_min) diag_max.mv_min = ui32_mv;
+				if (ui32_mv > diag_max.mv_max) diag_max.mv_max = ui32_mv;
+				if (ui8_motor_temp_sensor_ok && MS.Temperature > diag_max.motor_temp_max) diag_max.motor_temp_max = MS.Temperature;
+				if (MS.int_Temperature > diag_max.ctrl_temp_max) diag_max.ctrl_temp_max = MS.int_Temperature;
+				if (ui32_v < 65535 && ui32_v > diag_max.speed_max) diag_max.speed_max = ui32_v;
+			}
+		}
 
 		//setup app requested hall + KV autodetect over SWD (only while the motor is switched off)
 		//The command stays pending until the motor stands still (no hall edge for ~1 s) and no current is asked for: an
@@ -773,7 +863,7 @@ int main(void)
 			HAL_Delay(2); //a few PWM cycles: the interrupt resets the controllers and the voltage while the PWM is off
 			autodetect();
 		}
-#if defined(SENSORLESS) && defined(PARAM_ID)
+#ifdef SENSORLESS
 		if(ui8_setup_cmd==2 && SystemState == Stop && !MS.i_q_setpoint && !ui8_overcurrent){
 			ui8_setup_cmd=0;
 			CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
@@ -842,6 +932,26 @@ int main(void)
 			ui16_torque =  ui32_torque_cumulated_raw>>4;
 			ui8_adc_regular_flag=0;
 		}
+#ifndef NCTE
+		//throttle fault: far above full throttle for 50 ms (signal shorted to 5 V, broken ground wire) would mean full
+		//power: the throttle is ignored until the reading is back below that limit for 0.5 s
+		if(RS_FLAG(SF_THROTTLE)){
+			static uint32_t ui32_thr_bad_since = 0, ui32_thr_ok_since = 0;
+			int32_t i32_thr_lim = RS.throttle_max + ((RS.throttle_max - (int32_t) ui16_throttle_offset) >> 2) + 50;
+			if ((int32_t) ui16_throttle > i32_thr_lim) {
+				ui32_thr_ok_since = 0;
+				if (!ui32_thr_bad_since) ui32_thr_bad_since = HAL_GetTick() | 1;
+				else if (HAL_GetTick() - ui32_thr_bad_since > 50) ui8_throttle_fault = 1;
+			}
+			else {
+				ui32_thr_bad_since = 0;
+				if (ui8_throttle_fault) {
+					if (!ui32_thr_ok_since) ui32_thr_ok_since = HAL_GetTick() | 1;
+					else if (HAL_GetTick() - ui32_thr_ok_since > 500) ui8_throttle_fault = 0;
+				}
+			}
+		}
+#endif
 
 		//PAS signal processing
 		if(ui8_PAS_flag){
@@ -895,6 +1005,7 @@ int main(void)
 
 		//current target calculation
 		//highest priority: regen by brake lever
+		uint8_t ui8_lim = 0;   //LIM_* set below where a limit reduces the current
 
 
 		if(RS_FLAG(SF_ADC_BRAKE)){ //proportional regen with an analog brake sensor on AD2
@@ -978,7 +1089,8 @@ int main(void)
 				}
 			}
 
-			if(RS_FLAG(SF_THROTTLE)){ //throttle override
+			if(ui8_throttle_fault) uint16_mapped_throttle = 0;
+			else if(RS_FLAG(SF_THROTTLE)){ //throttle override
 #ifdef NCTE
 				uint16_mapped_throttle = map(ui16_throttle, RS.throttle_max, ui16_throttle_offset,RS.ph_current_max,0);
 #else
@@ -1029,12 +1141,14 @@ int main(void)
 
 		//ramp down setpoint at speed limit (legal mode), only if no regen active
 		if(RS_FLAG(SF_LEGAL) && !brake_flag){
+			int32_t i32_before = int32_temp_current_target;
 			if(uint32_PAS_counter<RS.pas_timeout){
 				int32_temp_current_target=map(uint32_SPEEDx100_cumulated>>SPEEDFILTER, MP.speedLimit*100,(MP.speedLimit+2)*100,int32_temp_current_target,0);
 			}
 			else{ //limit to 6km/h if pedals are not turning
 				int32_temp_current_target=map(uint32_SPEEDx100_cumulated>>SPEEDFILTER, 500,700,int32_temp_current_target,0);
 			}
+			if(int32_temp_current_target < i32_before) ui8_lim |= LIM_SPEED;
 		}
 
 #if (DISPLAY_TYPE & DISPLAY_TYPE_KINGMETER)
@@ -1052,7 +1166,9 @@ int main(void)
 #endif
 			//soft ramp down of the motor current when the battery voltage approaches the cutoff (all modes: PAS, throttle, push, VESC, display)
 			if(!brake_flag && int32_temp_current_target>0){
+				int32_t i32_before = int32_temp_current_target;
 				int32_temp_current_target=map(MS.Voltage*CAL_V, RS.battery_voltage_min, RS.battery_voltage_min+RS.voltage_ramp_mv, 0, int32_temp_current_target);
+				if(int32_temp_current_target < i32_before) ui8_lim |= LIM_VOLTAGE;
 			}
 #ifndef SENSORLESS
 			//KV detect: its current replaces throttle / PAS here, before MS.i_q_setpoint is written. It used to be written
@@ -1061,9 +1177,12 @@ int main(void)
 			if(ui8_KV_detect_flag) int32_temp_current_target = ui8_KV_detect_flag;
 #endif
 			MS.i_q_setpoint=map(MS.Temperature, RS.motor_temp_threshold,RS.motor_temp_max,int32_temp_current_target,0); //ramp down power with temperature to avoid overheating the motor
-#if(INT_TEMP_25)
-			MS.i_q_setpoint=map(MS.int_Temperature, CONTROLLER_TEMPERATURE_THRESHOLD,CONTROLLER_TEMPERATURE_MAX,MS.i_q_setpoint,0); //ramp down power with processor temperatur to avoid overheating the controller
-#endif
+			if(MS.i_q_setpoint != int32_temp_current_target) ui8_lim |= LIM_TEMP;
+			if(ui8_int_temp_calibrated){ //only with a calibrated sensor (+-15 deg C without): see the start up
+				int32_t i32_before = MS.i_q_setpoint;
+				MS.i_q_setpoint=map(MS.int_Temperature, CONTROLLER_TEMPERATURE_THRESHOLD,CONTROLLER_TEMPERATURE_MAX,MS.i_q_setpoint,0); //ramp down power with processor temperatur to avoid overheating the controller
+				if(MS.i_q_setpoint != i32_before) ui8_lim |= LIM_TEMP;
+			}
 
 			//stall protection: more than half the max current for 3 s without the motor turning -> limit to a quarter,
 			//until the motor turns again or the request is released (protects motor and MOSFETs, e.g. blocked wheel)
@@ -1085,10 +1204,13 @@ int main(void)
 				}
 				if (ui8_stall_limited) {
 					int32_t i32_lim = RS.ph_current_max >> 2;
+					ui8_lim |= LIM_STALL;
 					if (MS.i_q_setpoint > i32_lim) MS.i_q_setpoint = i32_lim;
 					if (MS.i_q_setpoint < -i32_lim) MS.i_q_setpoint = -i32_lim;
 				}
 			}
+
+			ui8_limit_flags = ui8_lim;
 
 			//overcurrent trip recovery: after the request has been released for 1 s (3 trips: off until restart)
 			if (ui8_overcurrent) {
@@ -1995,6 +2117,7 @@ int main(void)
 						ui8_overcurrent = 1;
 						if (ui8_oc_trips < 255) ui8_oc_trips++;
 						ui8_oc_count = 0;
+						scope_trigger(DIAG_EV_OVERCURRENT);
 					}
 				}
 				else ui8_oc_count = 0;
@@ -2060,7 +2183,7 @@ int main(void)
 			//int16_current_target=0;
 			// call FOC procedure if PWM is enabled
 
-#if defined(SENSORLESS) && defined(PARAM_ID)
+#ifdef SENSORLESS
 			if (ui8_pid_rotate) q31_teta_obs += i32_pid_step;   //parameter identification: open loop field
 #endif
 			if (ui8_tone_on) {
@@ -2069,7 +2192,7 @@ int main(void)
 				uint8_t k;
 				int16_t i16_i[3] = {i16_ph1_current, i16_ph2_current, -i16_ph1_current - i16_ph2_current};
 				ui32_tone_phase += ui32_tone_step;
-				arm_sin_cos_q31((q31_t) ui32_tone_phase, &q31_s, &q31_c);
+				sin_cos_q31((q31_t) ui32_tone_phase, &q31_s, &q31_c);
 				int32_t i32_u = ((int32_t) i16_tone_amp * (q31_s >> 16)) >> 15;
 				svpwm((i32_u * i16_tone_ca) >> 10, (i32_u * i16_tone_sa) >> 10);
 				for (k = 0; k < 3; k++) {
@@ -2084,6 +2207,11 @@ int main(void)
 				FOC_calculation(i16_ph1_current, i16_ph2_current, q31_rotorposition_absolute, (((int16_t)i8_direction*i8_reverse_flag)*MS.i_q_setpoint), &MS);
 #endif
 			}
+#ifdef SENSORLESS
+			scope_sample((int16_t) MS.i_q, (int16_t) MS.i_d, (int16_t) MS.u_q, (int16_t) (q31_teta_obs >> 16));
+#else
+			scope_sample((int16_t) MS.i_q, (int16_t) MS.i_d, (int16_t) MS.u_q, (int16_t) (q31_rotorposition_absolute >> 16));
+#endif
 			if (READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) { if (ui16_moe_cycles < 65535) ui16_moe_cycles++; }
 			else {
 				ui16_moe_cycles = 0;
@@ -2576,6 +2704,9 @@ int main(void)
 			q31_rotorposition_absolute += i8_dir * 11930465; //drive motor in open loop with steps of 1 deg
 			ui8_setup_progress = ui8_progress_start + (uint8_t)((i*50UL)/1080);
 			HAL_Delay(5);
+#if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
+			Ionrise_Service(); //the display keeps its link during the 11 s sweep and shows the progress
+#endif
 
 			if (ui8_hall_state_old != ui8_hall_state) {
 
@@ -2773,7 +2904,7 @@ int main(void)
 		}
 	}
 
-#if defined(SENSORLESS) && defined(PARAM_ID)
+#ifdef SENSORLESS
 	// ---- motor parameter identification: a temporary firmware of the setup apps (sensorless motors) ----
 	// The app flashes this build, writes ui8_setup_cmd = 2, reads the results, saves them in the settings and
 	// installs the normal firmware again. Wheel lifted, the motor turns for a few seconds in step 3.
@@ -2784,6 +2915,8 @@ int main(void)
 	// 3. flux linkage: the field is turned open loop (I/f) up to 20 electrical rev/s, the rotor follows; then the
 	//    current is controlled to 0 and the voltage is the back-EMF alone: flux = U / w
 	// Phase volts per voltage unit = Vbat / 3511 (svpwm), amps per current unit = CAL_I mA.
+	// Since the IONRISE version part of every sensorless firmware: also started by the display (ION_ACT_MOTOR_DETECT)
+	// or by the setup apps (ui8_setup_cmd = 2); the observer values are used at once and kept in the EEPROM.
 	volatile uint8_t ui8_pid_state = 0;      // 0 idle, 1 resistance, 2 inductance, 3 flux, 4 done, 5 failed
 	volatile uint8_t ui8_pid_progress = 0;   // %
 	volatile int32_t i32_pid_r_mohm = 0;     // results: mOhm, uH, uWb
@@ -2801,6 +2934,9 @@ int main(void)
 		while (ms--) {
 			HAL_Delay(1);
 			HAL_IWDG_Refresh(&hiwdg);
+#if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
+			Ionrise_Service(); //the display keeps its link and sees the progress
+#endif
 			if (ui8_overcurrent || !HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)) return 1;
 		}
 		return 0;
@@ -2926,6 +3062,17 @@ int main(void)
 		i32_pid_obs_r = (i32_pid_r_mohm * 512 + 750) / 1500;
 		i32_pid_obs_l = (i32_pid_l_uh * 437 + 5000) / 10000;
 		i32_pid_obs_flux = (i32_pid_flux_uwb * 256 + 500) / 1000;
+		if (i32_pid_obs_r < 1 || i32_pid_obs_l < 1 || i32_pid_obs_flux < 1 ||
+				i32_pid_obs_r > 32767 || i32_pid_obs_l > 32767 || i32_pid_obs_flux > 32767) goto fail;   //implausible
+		RS.obs_resistance = i32_pid_obs_r;           //the observer reads RS: in use at once
+		RS.obs_inductance = i32_pid_obs_l;
+		RS.obs_flux_linkage = i32_pid_obs_flux;
+		HAL_FLASH_Unlock();
+		EE_WriteVariable(EEPROM_OBS_L, (int16_t) i32_pid_obs_l);
+		EE_WriteVariable(EEPROM_OBS_R, (int16_t) i32_pid_obs_r);
+		EE_WriteVariable(EEPROM_OBS_FLUX, (int16_t) i32_pid_obs_flux);
+		HAL_FLASH_Lock();
+		ui8_obs_measured = 1;
 		ui8_pid_progress = 100;
 		ui8_pid_state = 4;
 		goto end;

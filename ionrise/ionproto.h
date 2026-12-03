@@ -77,6 +77,7 @@
 #define ION_CAP_SENSORLESS   (1u << 7)   /* runs sensorless */
 #define ION_CAP_REGEN        (1u << 8)   /* regenerative braking */
 #define ION_CAP_FIELD_WEAK   (1u << 9)   /* field weakening */
+#define ION_CAP_MOTOR_DETECT (1u << 10)  /* ACTION motor parameter detect (sensorless observer) */
 
 /* handshake key (constant; proves both ends speak IONRISE, it is not encryption) */
 #define ION_KEY              "IONRISE"
@@ -116,7 +117,11 @@
 #define ION_TR_STATUS        16  /* u16 ION_ST_* */
 #define ION_TR_ERRORS        18  /* u16 ION_ER_* */
 #define ION_TR_ERROR_CODE    20  /* u8  legacy display code (hex style, e.g. 0x25), 0 = none */
-#define ION_TR_RESERVED      21  /* u8  0 */
+#define ION_TR_PROGRESS      21  /* u8  action: 0..100 % while ION_ST_BUSY, else ION_PROG_* of the last action */
+#define ION_TR_RESERVED      ION_TR_PROGRESS   /* old name */
+#define ION_PROG_NONE        0x00u
+#define ION_PROG_FAILED      0xFEu
+#define ION_PROG_OK          0xFFu
 #define ION_TR_LEN           22
 
 #define ION_ST_MOTOR_ON      (1u << 0)
@@ -165,6 +170,7 @@
 #define ION_ACT_CLEAR_ERRORS 0x03u
 #define ION_ACT_MOTOR_STOP   0x04u   /* PWM off until assist goes back to 0 */
 #define ION_ACT_REVERT       0x05u   /* staging = active */
+#define ION_ACT_MOTOR_DETECT 0x06u   /* motor stopped, wheel lifted: measures R, L, flux; the motor turns ~4 s */
 
 /* ---------------- codec API (ionproto.c) ---------------- */
 uint16_t ion_crc16(uint16_t crc, const uint8_t *p, uint16_t n);

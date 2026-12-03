@@ -23,6 +23,7 @@
 "Src/display_tongsheng.o"
 "Src/display_vesc.o"
 "Src/display_ionrise.o"
+"Src/diag.o"
 "Src/eeprom.o"
 "Src/main.o"
 "Src/sensorless.o"

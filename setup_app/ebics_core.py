@@ -788,6 +788,9 @@ LIVE_VARS = {
     "i32_pid_r_mohm": ("i32", 0), "i32_pid_l_uh": ("i32", 0), "i32_pid_flux_uwb": ("i32", 0),
     "i32_pid_obs_r": ("i32", 0), "i32_pid_obs_l": ("i32", 0), "i32_pid_obs_flux": ("i32", 0),
     "i16_oc_capture": ("i16", 0),
+    # diagnostics (Inc/diag.h)
+    "ui8_throttle_fault": ("u8", 0), "ui8_limit_flags": ("u8", 0), "ui8_int_temp_calibrated": ("u8", 0),
+    "ui16_stack_used": ("u16", 0), "ui8_scope_state": ("u8", 0),
 }
 MS_FIELDS = {"Voltage": ("i32", 0), "Speed": ("u32", 4), "i_q": ("i32", 12), "i_q_setpoint": ("i32", 16),
              "u_abs": ("i32", 44), "Battery_Current": ("i32", 48), "assist_level": ("u8", 54),

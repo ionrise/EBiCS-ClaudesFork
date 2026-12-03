@@ -37,7 +37,11 @@ import kunteng_core as kt  # noqa: E402
 
 SYMBOLS = (list(core.LIVE_VARS) + core.HALLS + core.HALL_DIRS +
            ["MS", "adcData", "ui8_setup_cmd", "RS", "ui8_settings_source", "ui8_motor_temp_sensor_ok",
-            "ebics_settings_flash"])
+            "ebics_settings_flash",
+            # diagnostics (Inc/diag.h, setup_app/diag_dump.py)
+            "diag_log", "diag_max", "ui16_stack_used", "i16_scope", "ui8_scope_cmd", "ui8_scope_state",
+            "ui8_scope_decim", "ui8_scope_cause", "ui16_scope_pos", "ui8_throttle_fault", "ui8_limit_flags",
+            "ui8_int_temp_calibrated", "ui8_obs_measured"])
 TREE = ["Src", "Inc", "Drivers", "Startup", "make", "ionrise", "STM32F103C6Tx_FLASH.ld"]
 FLASH_BASE = 0x08000000
 EEPROM_START = 0x08007800

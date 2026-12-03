@@ -145,7 +145,8 @@ The display checks proof_c. If it is wrong, it does not continue (wrong protocol
 | 7 | SENSORLESS | motor runs sensorless |
 | 8 | REGEN | regenerative braking configured |
 | 9 | FIELD_WEAK | field weakening configured |
-| 10–15 | | reserved, 0 |
+| 10 | MOTOR_DETECT | ACTION motor parameter detect implemented (sensorless) |
+| 11–15 | | reserved, 0 |
 
 ### AUTH `0x02`
 
@@ -225,7 +226,7 @@ so the display tells the two apart by the length):
 | 16 | u16 | | status bits |
 | 18 | u16 | | error bits |
 | 20 | u8 | | legacy error code for the display, 0 = none (section 5.1) |
-| 21 | u8 | | reserved, 0 |
+| 21 | u8 | | action progress: 0–100 % while `BUSY` is set; otherwise the result of the last action, 0xFF done, 0xFE failed, 0 none (older controllers: always 0) |
 
 The **controller computes the speed** from its own wheel circumference and speed source (hall, external sensor,
 sensorless). 0.01 km/h steps up to 655 km/h cover very fast vehicles; the display shows up to 999.9.
@@ -302,6 +303,7 @@ Request, 4 bytes: `action u8`, `argument[3]` (0 unless stated). Response `0xB0`:
 | 0x03 | CLEAR_ERRORS | |
 | 0x04 | MOTOR_STOP | PWM off immediately, stays off until the assist demand returns to 0 |
 | 0x05 | REVERT | staging = active (discard unapplied writes) |
+| 0x06 | MOTOR_DETECT | motor stopped, wheel lifted; measures resistance, inductance and flux linkage for the sensorless observer (the motor turns for ~4 s), `BUSY` and progress (telemetry byte 21) while running. The controller uses the values at once and keeps them; the display reads the settings block afterwards. Brake = abort; cap MOTOR_DETECT |
 
 ### DIAG `0x31` (optional, cap DIAG)
 

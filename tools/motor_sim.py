@@ -3,7 +3,7 @@ EBiCS motor control simulator (host side, no hardware needed).
 
 Runs a bit-exact Python port of the firmware's fast loop against a PMSM motor model:
   - FOC_calculation(), PI_control(), runPIcontrol() incl. battery current limit, svpwm()   (Src/FOC.c, Src/main.c)
-  - CMSIS q31 clarke / park / inverse park / sin_cos / sqrt with the library's saturation behaviour
+  - CMSIS q31 clarke / park / inverse park / sqrt, the firmware's own table sin_cos with the library's saturation behaviour
   - hall angle interpolation and 6-step fallback of the injected-ADC interrupt               (Src/main.c)
   - sensorless observer, atan2, open loop start, stall detection                           (Src/sensorless.c)
 Every C int32 / int64 operation is checked: an overflow is recorded as a finding instead of silently wrapping.
@@ -91,9 +91,26 @@ def inv_park_q31(d, q, s, c):
     return sat32(p1 - p2), sat32(p4 + p3)
 
 
+SIN_TAB = [round(65535 * math.sin(i * math.pi / 2 / 128)) for i in range(129)]   # Src/FOC.c sin_tab
+
+
+def _sin_u32(a):
+    """Src/FOC.c sin_u32(): quarter wave table, linear interpolation (bit exact)."""
+    a &= 0xFFFFFFFF
+    x = a & 0x3FFFFFFF
+    if a & 0x40000000:
+        x = 0x40000000 - x
+    i = x >> 23
+    v = SIN_TAB[i]
+    if i < 128:
+        v += ((SIN_TAB[i + 1] - v) * ((x >> 7) & 0xFFFF)) >> 16
+    v <<= 15
+    return -v if a & 0x80000000 else v
+
+
 def sin_cos_q31(theta):
-    a = math.pi * theta / 2 ** 31
-    return sat32(round(math.sin(a) * 2 ** 31)), sat32(round(math.cos(a) * 2 ** 31))
+    """Src/FOC.c sin_cos_q31() (replaced CMSIS arm_sin_cos_q31)."""
+    return _sin_u32(theta), _sin_u32(theta + 0x40000000)
 
 
 def sqrt_q31(x):

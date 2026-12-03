@@ -20,6 +20,7 @@
 #include "settings.h"
 #include "ionctrl.h"
 #include "display_ionrise.h"
+#include "diag.h"
 // the shared protocol code (ionrise/, also used by iondisp and the KT firmware) is compiled here, so only
 // the IONRISE build contains it (the other display builds keep the RAM of its buffers)
 #include "ionproto.c"
@@ -39,6 +40,14 @@ extern volatile uint8_t ui8_motor_temp_sensor_ok;
 extern volatile uint8_t ui8_overcurrent;
 extern volatile uint8_t ui8_setup_cmd;
 extern volatile uint8_t ui8_phase_fault;
+extern volatile uint8_t ui8_setup_state, ui8_setup_progress;
+#ifdef SENSORLESS
+extern volatile uint8_t ui8_pid_state, ui8_pid_progress;
+#endif
+static uint8_t ui8_last_action;      // ION_ACT_* started last: its result goes into telemetry byte 21
+extern volatile uint8_t ui8_throttle_fault;
+extern volatile uint8_t ui8_limit_flags;
+extern volatile uint8_t ui8_stall_limited;
 extern volatile int32_t i32_fw_id;
 
 ION_t ION;
@@ -50,9 +59,11 @@ static uint8_t staging[EBICS_SETTINGS_SIZE];
 
 const ionc_info_t ionc_info = {
 	ION_FW_EBICS_LISHUI, 0, 0x0100, ION_LAYOUT_EBICS_V1, 1, EBICS_SETTINGS_SIZE,
-	ION_CAP_LIVE_APPLY | ION_CAP_HANDOFF | ION_CAP_HALL_DETECT
+	ION_CAP_LIVE_APPLY | ION_CAP_HANDOFF
 #ifdef SENSORLESS
-	| ION_CAP_SENSORLESS
+	| ION_CAP_SENSORLESS | ION_CAP_MOTOR_DETECT
+#else
+	| ION_CAP_HALL_DETECT                                  // no halls to detect in the sensorless build
 #endif
 	, (uint8_t *) &RS, staging
 };
@@ -130,7 +141,20 @@ void ionc_port_telemetry(uint8_t *r)
 	t->torque = RS_FLAG(SF_TORQUE_SENSOR) ? (uint16_t) uint32_torque_cumulated : 0xFFFF;
 	t->assist = MS.assist_level;
 	t->duty = (MS.u_abs * 100) / _U_MAX;
-	t->reserved = 0;
+	// action progress / result (ION_TR_PROGRESS)
+	t->reserved = ION_PROG_NONE;
+	if (ui8_last_action == ION_ACT_HALL_DETECT) {
+		if (ui8_setup_state == 1 || ui8_setup_state == 2) { st |= ION_ST_BUSY; t->reserved = ui8_setup_progress > 100 ? 100 : ui8_setup_progress; }
+		else if (ui8_setup_state == 3) t->reserved = ION_PROG_OK;
+		else if (ui8_setup_state == 4) t->reserved = ION_PROG_FAILED;
+	}
+#ifdef SENSORLESS
+	if (ui8_last_action == ION_ACT_MOTOR_DETECT) {
+		if (ui8_pid_state >= 1 && ui8_pid_state <= 3) { st |= ION_ST_BUSY; t->reserved = ui8_pid_progress; }
+		else if (ui8_pid_state == 4) t->reserved = ION_PROG_OK;
+		else if (ui8_pid_state == 5) t->reserved = ION_PROG_FAILED;
+	}
+#endif
 
 	if (READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) st |= ION_ST_MOTOR_ON;
 	if (brake_flag) st |= ION_ST_BRAKE;
@@ -144,6 +168,10 @@ void ionc_port_telemetry(uint8_t *r)
 	st |= ION_ST_SENSORLESS;
 #endif
 	if (ui8_setup_cmd) st |= ION_ST_BUSY;
+	if (ui8_limit_flags & LIM_SPEED) st |= ION_ST_SPEED_LIMIT;
+	if (ui8_limit_flags & LIM_TEMP) st |= ION_ST_TEMP_DERATE;
+	if (ui8_limit_flags & LIM_VOLTAGE) st |= ION_ST_LOW_VOLTAGE;
+	if (ui8_limit_flags & LIM_STALL) st |= ION_ST_CURRENT_LIMIT;
 	t->status = st;
 
 	if (ui8_overcurrent) er |= ION_ER_OVERCURRENT;
@@ -152,8 +180,10 @@ void ionc_port_telemetry(uint8_t *r)
 	if (MS.int_Temperature > CONTROLLER_TEMPERATURE_MAX) er |= ION_ER_CTRL_TEMP;
 	if (ui8_phase_fault) er |= ION_ER_PHASE;
 	if (ui8_settings_source == 2) er |= ION_ER_SETTINGS;
+	if (ui8_throttle_fault) er |= ION_ER_THROTTLE;
+	if (ui8_stall_limited) er |= ION_ER_STALL;
 	t->errors = er;
-	t->code = ui8_overcurrent ? 0x21 : ui8_phase_fault ? 0x23 : 0;
+	t->code = ui8_overcurrent ? 0x21 : ui8_phase_fault ? 0x23 : ui8_throttle_fault ? 0x22 : 0;
 }
 
 uint8_t ionc_port_apply(uint8_t mode)
@@ -186,7 +216,15 @@ uint8_t ionc_port_action(uint8_t action, const uint8_t *arg)
 	case ION_ACT_HALL_DETECT:
 		if (!ionc_port_motor_stopped() || ui8_setup_cmd) return ION_E_BUSY;
 		ui8_setup_cmd = 1;                                  // hall + KV autodetect of the main loop
+		ui8_last_action = ION_ACT_HALL_DETECT;
 		return ION_OK;
+#ifdef SENSORLESS
+	case ION_ACT_MOTOR_DETECT:
+		if (!ionc_port_motor_stopped() || ui8_setup_cmd || (ui8_pid_state >= 1 && ui8_pid_state <= 3)) return ION_E_BUSY;
+		ui8_setup_cmd = 2;                                  // pid_measure() of the main loop
+		ui8_last_action = ION_ACT_MOTOR_DETECT;
+		return ION_OK;
+#endif
 	case ION_ACT_CLEAR_ERRORS:
 		ui8_overcurrent = 0;
 		return ION_OK;

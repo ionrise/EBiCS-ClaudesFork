@@ -24,6 +24,38 @@ q31_t	temp4=0;
 q31_t	temp5=0;
 q31_t	temp6=0;
 
+// sine and cosine of a q31 angle (-2^31 ... 2^31 = -180 ... +180 deg, like arm_sin_cos_q31), results q31.
+// Quarter wave table (16 bit) with linear interpolation: error below 5e-5 (a PWM step is 5e-4), 258 bytes
+// instead of the 2 KB q31 table and the 0.6 KB code of CMSIS arm_sin_cos_q31.
+static const uint16_t sin_tab[129] = {   // sin(0 ... 90 deg) x 65535 in 128 steps
+	0, 804, 1608, 2412, 3216, 4019, 4821, 5623, 6424, 7223, 8022, 8820, 9616, 10411, 11204, 11996,
+	12785, 13573, 14359, 15142, 15924, 16703, 17479, 18253, 19024, 19792, 20557, 21319, 22078, 22834, 23586, 24334,
+	25079, 25820, 26557, 27291, 28020, 28745, 29465, 30181, 30893, 31600, 32302, 32999, 33692, 34379, 35061, 35738,
+	36409, 37075, 37736, 38390, 39039, 39682, 40319, 40950, 41575, 42194, 42806, 43411, 44011, 44603, 45189, 45768,
+	46340, 46905, 47464, 48014, 48558, 49095, 49624, 50145, 50659, 51166, 51664, 52155, 52638, 53113, 53580, 54039,
+	54490, 54933, 55367, 55794, 56211, 56620, 57021, 57413, 57797, 58171, 58537, 58895, 59243, 59582, 59913, 60234,
+	60546, 60850, 61144, 61429, 61704, 61970, 62227, 62475, 62713, 62942, 63161, 63371, 63571, 63762, 63943, 64114,
+	64276, 64428, 64570, 64703, 64826, 64939, 65042, 65136, 65219, 65293, 65357, 65412, 65456, 65491, 65515, 65530,
+	65535,
+};
+
+static q31_t sin_u32(uint32_t a)
+{
+	uint32_t x = a & 0x3FFFFFFFu;                 // position inside the quadrant, 30 bits
+	if (a & 0x40000000u) x = 0x40000000u - x;     // 2nd and 4th quadrant: mirrored
+	uint32_t i = x >> 23;                         // 0 ... 128
+	int32_t v = sin_tab[i];
+	if (i < 128) v += ((int32_t) (sin_tab[i + 1] - v) * (int32_t) ((x >> 7) & 0xFFFFu)) >> 16;
+	v <<= 15;                                     // 65535 -> 0x7FFF8000
+	return (a & 0x80000000u) ? -v : v;
+}
+
+void sin_cos_q31(q31_t theta, q31_t *s, q31_t *c)
+{
+	*s = sin_u32((uint32_t) theta);
+	*c = sin_u32((uint32_t) theta + 0x40000000u);
+}
+
 q31_t q31_i_q_fil = 0;
 q31_t q31_i_d_fil = 0;
 
@@ -62,7 +94,7 @@ void FOC_calculation(int16_t int16_i_as, int16_t int16_i_bs, q31_t q31_teta, int
 	// Clark transformation
 	arm_clarke_q31((q31_t)int16_i_as, (q31_t)int16_i_bs, &q31_i_alpha, &q31_i_beta);
 
-	arm_sin_cos_q31(q31_teta, &sinevalue, &cosinevalue);
+	sin_cos_q31(q31_teta, &sinevalue, &cosinevalue);
 	if(sinevalue==-2147483648)sinevalue=-2147483647;
 	if(cosinevalue==2147483648)cosinevalue=2147483647;
 
