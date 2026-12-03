@@ -39,6 +39,18 @@ uint8_t throttle_is_set (void);
 uint16_t ui16_display_wheel_perimeter_mm = 0;
 uint8_t ui8_display_power_pct = 100;  // power limit of the display (IONRISE), % of the current limits
 uint8_t ui8_display_no_throttle = 0;  // the display asks to ignore the throttle (IONRISE)
+uint8_t ui8_display_walk_x10 = 0;     // walk assist: speed limit (0.1 km/h) while the display asks for it, 0 = off
+uint8_t ui8_display_walk_ttl = 0;     // ebike_app ticks (100 ms) the request stays without a new message
+
+// walk assist request of a display: ui8_x10 = speed limit (0.1 km/h), 0 = the default, never above 6.0 km/h.
+// It ends by itself 1 s after the last message that asked for it (display unplugged while walking).
+static void set_walk (uint8_t ui8_on, uint8_t ui8_x10)
+{
+  if (!ui8_on) { ui8_display_walk_x10 = 0; ui8_display_walk_ttl = 0; return; }
+  if ((ui8_x10 == 0) || (ui8_x10 > WALK_SPEED_MAX_X10)) { ui8_x10 = WALK_SPEED_MAX_X10; }
+  ui8_display_walk_x10 = ui8_x10;
+  ui8_display_walk_ttl = 10;
+}
 extern uint8_t ui8_pas_cadence_rpm;
 extern volatile uint8_t ui8_ad_cmd;
 extern volatile uint8_t ui8_ad_active;
@@ -228,7 +240,9 @@ static void kt_poll (void)
   for (ui8_i = 0; ui8_i <= 12; ui8_i++) { if (ui8_i != 7) { ui8_crc ^= ui8_p[ui8_i]; } }
   if (((ui8_crc ^ 10) == ui8_p[7]) || ((ui8_crc ^ 9) == ui8_p[7]) || ((ui8_crc ^ 2) == ui8_p[7]))
   {
-    lcd_configuration_variables.ui8_assist_level = ui8_p[3] & 7;
+    ui8_i = ui8_p[3] & 7;
+    set_walk (ui8_i == 6, 0);                                           // level 6 = walk assist
+    if (ui8_i != 6) { lcd_configuration_variables.ui8_assist_level = ui8_i; }
     lcd_configuration_variables.ui8_motor_characteristic = ui8_p[5];
     lcd_configuration_variables.ui8_wheel_size = ((ui8_p[6] & 192) >> 6) | ((ui8_p[4] & 7) << 2);
     lcd_configuration_variables.ui8_max_speed = 10 + (((ui8_p[4] & 248) >> 3) | (ui8_p[6] & 32));
@@ -384,6 +398,7 @@ static void bf_poll (void)
     if (rx_peek (3) == (uint8_t) (0x16 + 0x0B + ui8_v))
     {
       // Bafang codes for the 9 level display, 3 and 5 level displays use a subset
+      set_walk (ui8_v == 6, 0);
       switch (ui8_v)
       {
         case 0: lcd_configuration_variables.ui8_assist_level = 0; break;
@@ -392,7 +407,7 @@ static void bf_poll (void)
         case 2: case 23: case 3: lcd_configuration_variables.ui8_assist_level = 3; break;
         case 12: case 27: case 28: lcd_configuration_variables.ui8_assist_level = 4; break;
         case 29: case 30: lcd_configuration_variables.ui8_assist_level = 5; break;
-        default: break; // 6 = walk assist: not supported
+        default: break; // 6 = walk assist (set_walk), the level stays
       }
     }
     rx_drop (4);
@@ -455,6 +470,7 @@ static void km618_poll (void)
   while (rx_count () && (rx_peek (0) != 0x3A)) { rx_drop (1); }
   if (rx_count () < 5) { return; }
   if (xor_sum (1, 3) != rx_peek (4)) { rx_drop (1); return; }
+  set_walk ((rx_peek (1) & 0x10) != 0, 0);
   set_assist_level (rx_peek (1) & 0x07);
   set_max_speed (((rx_peek (2) & 0xF8) >> 3) + 10);
   set_wheel_mm (ui16_km618_wheel_mm[rx_peek (2) & 0x07]);
@@ -544,7 +560,8 @@ static void ts_poll (void)
   else if (ui8_b & 0x40) { ui8_i = 2; }
   else if (ui8_b & 0x80) { ui8_i = 1; }
   else { ui8_i = 0; }
-  set_assist_level (ui8_i);                    // walk assist (0x20) and light: not on the KT controller
+  set_assist_level (ui8_i);                    // light: not on the KT controller
+  set_walk ((rx_peek (1) & 0x20) != 0, 0);
   ui8_b = rx_peek (3);
   if (ui8_b) { set_wheel_mm ((uint16_t) ui8_b * 80); } // inch -> mm (x 25.4 x pi)
   set_max_speed (rx_peek (5));
@@ -828,11 +845,13 @@ void ionc_port_control (const uint8_t *req)
   lcd_configuration_variables.ui8_max_speed = (ui16_limit > 255) ? 255 : (uint8_t) ui16_limit;
   ui8_display_power_pct = (ui8_pct > 100) ? 100 : ui8_pct;
   ui8_display_no_throttle = (req[ION_TQ_FLAGS] & ION_CF_NO_THROTTLE) ? 1 : 0;
+  set_walk ((req[ION_TQ_FLAGS] & ION_CF_WALK) != 0, req[ION_TQ_WALK_SPEED]);
 }
 
 void ionc_port_link_lost (void)
 {
   ui8_ion_assist = 0;
+  set_walk (0, 0);
 }
 
 void ionc_port_telemetry (uint8_t *r)
@@ -881,6 +900,7 @@ void ionc_port_telemetry (uint8_t *r)
   if (!ebike_app_is_throttle_released ()) { ui16_status |= ION_ST_THROTTLE; }
   if (ui8_pas_cadence_rpm) { ui16_status |= ION_ST_PAS; }
   if (ebike_app_cruise_control_is_set ()) { ui16_status |= ION_ST_CRUISE; }
+  if (ui8_display_walk_x10) { ui16_status |= ION_ST_WALK; }
   if (ui8_fw_angle) { ui16_status |= ION_ST_FIELD_WEAK; }
   if (ionc_linked ()) { ui16_status |= ION_ST_LINKED; }
   if (ui8_ad_active) { ui16_status |= ION_ST_BUSY; }

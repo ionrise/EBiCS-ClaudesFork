@@ -71,6 +71,7 @@ void ebike_throotle_type_throotle_pas (void);
 void ebike_throotle_type_torque_sensor (void);
 void read_throotle (void);
 void read_pas_cadence_and_direction (void);
+static void ebike_app_walk (void);
 
 void ebike_app_controller (void)
 {
@@ -90,6 +91,9 @@ void ebike_app_controller (void)
   // control the motor using specific algorithm
   if (kt_settings.ui8_throttle_type == EBIKE_THROTTLE_TYPE_TORQUE_SENSOR) { ebike_throotle_type_torque_sensor (); }
   else { ebike_throotle_type_throotle_pas (); }
+
+  // walk assist replaces throttle / PAS (the brake still wins in motor.c)
+  ebike_app_walk ();
 
   // a VESC device that sends current commands replaces throttle / PAS (the brake still wins in motor.c)
   {
@@ -334,11 +338,32 @@ uint8_t ebike_app_get_adc_throttle_value_cruise_control (void)
   return ui8_adc_throttle_value_cruise_control;
 }
 
-// an active VESC current command counts as throttle (recoveries, blocked motor, autodetect wait for its release)
+// an active VESC current command or walk assist counts as throttle (the motor starts from standstill only with
+// the throttle; recoveries, blocked motor, autodetect wait for its release)
 uint8_t ebike_app_is_throttle_released (void)
 {
   uint16_t ui16_request = display_current_request ();
-  return ui8_is_throotle_released && ((ui16_request == 0xFFFF) || (ui16_request == 0));
+  return ui8_is_throotle_released && ((ui16_request == 0xFFFF) || (ui16_request == 0)) && !ui8_display_walk_x10;
+}
+
+// walk assist: WALK_CURRENT_PERCENT of the motor current up to 1 km/h below the walk speed, down to 0 at it
+static void ebike_app_walk (void)
+{
+  int16_t i16_v;
+  int16_t i16_lim;
+  uint16_t ui16_i;
+
+  if (ui8_display_walk_ttl) { ui8_display_walk_ttl--; }
+  else { ui8_display_walk_x10 = 0; }                     // no new request for 1 s: the display is gone
+  if (!ui8_display_walk_x10) { return; }
+
+  i16_lim = ui8_display_walk_x10;
+  i16_v = (int16_t) (f_wheel_speed * 10.0);              // km/h x10
+  ui16_i = (uint16_t) (((uint32_t) ui16_motor_controller_max_current_10b * WALK_CURRENT_PERCENT) / 100);
+  if (i16_v >= i16_lim) { ui16_i = 0; }
+  else if (i16_v > i16_lim - 10) { ui16_i = (uint16_t) (((uint32_t) ui16_i * (uint16_t) (i16_lim - i16_v)) / 10); }
+  motor_controller_set_target_current_10b (ui16_i);
+  motor_controller_set_target_speed_erps (motor_controller_get_target_speed_erps_max ());
 }
 
 uint8_t ui8_ebike_app_get_wheel_speed (void)

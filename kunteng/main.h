@@ -218,6 +218,13 @@
 #define PAS_ASSIST_LEVEL_5 1.0
 #endif
 
+// walk assist (displays with a walk button): battery current in % of the motor current, full up to 1 km/h
+// below the walk speed, down to 0 at it. The speed comes from an IONRISE display (0.1 km/h), else 6.0 km/h.
+#ifndef WALK_CURRENT_PERCENT
+#define WALK_CURRENT_PERCENT 20
+#endif
+#define WALK_SPEED_MAX_X10 60
+
 
 #define PAS_DIRECTION_RIGHT 0
 #define PAS_DIRECTION_LEFT 1

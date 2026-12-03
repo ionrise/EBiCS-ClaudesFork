@@ -33,5 +33,7 @@ uint16_t display_current_request (void); // VESC current request (0.125 A), 0xFF
 int16_t display_assist (void);           // IONRISE assist demand 0 ... 255, -1 = other displays (levels)
 extern uint8_t ui8_display_power_pct;    // power limit of the display, % (100 = full)
 extern uint8_t ui8_display_no_throttle;  // 1 = ignore the throttle
+extern uint8_t ui8_display_walk_x10;     // walk assist: speed limit 0.1 km/h, 0 = off (KT, Bafang, KM 618U, Tongsheng, IONRISE)
+extern uint8_t ui8_display_walk_ttl;     // counted down by ebike_app every 100 ms: the request ends without new messages
 
 #endif /* _DISPLAY_H_ */

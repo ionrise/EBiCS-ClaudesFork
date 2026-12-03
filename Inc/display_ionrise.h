@@ -18,6 +18,7 @@
 typedef struct {
 	uint8_t power_pct;        // power limit of the display, % of the current limits
 	uint8_t walk;             // walk assist while set
+	uint8_t walk_x10;         // walk assist speed limit 0.1 km/h from the display, 0 = default (6.0 km/h)
 	uint8_t stop;             // ACTION MOTOR_STOP: assist 0 until the display's demand goes back to 0
 	uint8_t reset;            // reset (RAM hand-off) once the answer is sent
 } ION_t;

@@ -915,7 +915,14 @@ int main(void)
 		else if(MS.Voltage*CAL_V<RS.battery_voltage_min)int32_temp_current_target=0; //below cutoff: off (soft ramp above, see below)
 		//next priority: push assist
 #if (DISPLAY_TYPE == DISPLAY_TYPE_KUNTENG || DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
-		else if(ui8_Push_Assist_flag){int32_temp_current_target=(RS.pushassist_current);} //Kunteng: walk assist = level 6, IONRISE: walk flag
+		else if(ui8_Push_Assist_flag){ //Kunteng: walk assist = level 6, IONRISE: walk flag
+			//full push assist current up to 1 km/h below the walk speed, down to 0 at it (6.0 km/h, IONRISE: from the display, max 6.0)
+			int32_t walk_x100 = 600;
+#if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
+			if(ION.walk_x10 && ION.walk_x10 < 60) walk_x100 = ION.walk_x10*10;
+#endif
+			int32_temp_current_target=map(uint32_SPEEDx100_cumulated>>SPEEDFILTER, walk_x100-100, walk_x100, RS.pushassist_current, 0);
+		}
 #else
 		else if(ui8_Push_Assist_flag)int32_temp_current_target=(MS.assist_level*RS.pushassist_current)>>8; //does not work for BAFANG
 #endif

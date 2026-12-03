@@ -84,6 +84,7 @@ void ionc_port_control(const uint8_t *req)
 	MS.assist_level = ION.stop ? 0 : req[ION_TQ_ASSIST];       // 0..255, same path as KM5S
 	ION.walk = (req[ION_TQ_FLAGS] & ION_CF_WALK) ? 1 : 0;
 	ui8_Push_Assist_flag = ION.walk;
+	ION.walk_x10 = req[ION_TQ_WALK_SPEED];
 	HAL_GPIO_WritePin(LIGHT_GPIO_Port, LIGHT_Pin, (req[ION_TQ_FLAGS] & ION_CF_LIGHT) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 	if (!limit) limit = RS.speed_limit;
 	MP.speedLimit = limit > 255 ? 255 : limit;

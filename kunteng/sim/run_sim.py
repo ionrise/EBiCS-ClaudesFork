@@ -29,10 +29,10 @@ import ionproto as ion  # noqa: E402
 
 PWM_HZ = 15625
 CPU_HZ = 16_000_000
-# ucsim ignores the TIM1 repetition counter: the PWM interrupt comes at every counter turn (31.25 kHz)
-# instead of every second one (15.625 kHz). The firmware counts PWM interrupts, so for the firmware
-# time in the interrupt runs twice as fast. Hall timing is scaled by this to get the wanted erps.
-SIM_ISR_SCALE = 2
+# ucsim ignores the TIM1 repetition counter, so the SIMULATION build counts TIM1 up to 1023 instead
+# (pwm.c): the PWM interrupt comes at the real 15.625 kHz. (With the doubled rate of the centre aligned
+# mode the interrupt code no longer fitted between two interrupts, interrupts got lost: 70 instead of 50 erps.)
+SIM_ISR_SCALE = 1
 
 
 def ucsim():
