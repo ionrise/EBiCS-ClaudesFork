@@ -122,6 +122,13 @@ uint32_t settings_crc32(const uint8_t *data, uint32_t len)
 	return ~crc;
 }
 
+// RS changed in place (compiled defaults, measured observer values, clamps): the IONRISE display reads RS as the
+// active block and pushes it back later; with a stale CRC the controller refused its own values (E_INVALID)
+void settings_seal(void)
+{
+	RS.crc = settings_crc32((const uint8_t *) &RS, EBICS_SETTINGS_SIZE - 4);
+}
+
 // values that would divide by zero or make no sense: reject the whole block
 static uint8_t settings_plausible(const ebics_settings_t *s)
 {

@@ -471,6 +471,7 @@ int main(void)
 	if (RS.current_ramp_ms > 0 && i32_ramp_step16 < 1) i32_ramp_step16 = 1;
 	// field weakening: fw_current_max in fw_ramp_ms (16 FOC cycles per ms), voltage use to keep
 	if (RS.fw_current_max > RS.ph_current_max) RS.fw_current_max = RS.ph_current_max; //Id alone within the phase current
+	settings_seal(); //also the compiled defaults (no CRC in the table)
 	i32_fw_step16 = (RS.fw_current_max > 0) ? (int32_t)(((uint32_t)RS.fw_current_max << 16) / ((uint32_t)(RS.fw_ramp_ms ? RS.fw_ramp_ms : 500) * 16)) : 0;
 	if (RS.fw_current_max > 0 && i32_fw_step16 < 1) i32_fw_step16 = 1;
 	i32_fw_u_start = (_U_MAX * (RS.fw_voltage_pct ? RS.fw_voltage_pct : 90)) / 100;
@@ -761,6 +762,7 @@ int main(void)
 		if (ui8_settings_source != 3 && !EE_ReadVariable(EEPROM_OBS_L, &l) && !EE_ReadVariable(EEPROM_OBS_R, &r) &&
 				!EE_ReadVariable(EEPROM_OBS_FLUX, &f) && l > 0 && r > 0 && f > 0) {
 			RS.obs_inductance = l; RS.obs_resistance = r; RS.obs_flux_linkage = f;
+			settings_seal();
 			ui8_obs_measured = 1;
 		}
 	}
@@ -3089,6 +3091,7 @@ int main(void)
 		RS.obs_resistance = i32_pid_obs_r;           //the observer reads RS: in use at once
 		RS.obs_inductance = i32_pid_obs_l;
 		RS.obs_flux_linkage = i32_pid_obs_flux;
+		settings_seal();                             //the display imports this block after the detect
 		HAL_FLASH_Unlock();
 		EE_WriteVariable(EEPROM_OBS_L, (int16_t) i32_pid_obs_l);
 		EE_WriteVariable(EEPROM_OBS_R, (int16_t) i32_pid_obs_r);

@@ -55,7 +55,9 @@ ion_handoff_t ion_handoff __attribute__((section(".noinit")));
 
 static uint8_t rx_ring[ION_RX_BUFF];
 static uint8_t rx_tail;
-static uint8_t staging[EBICS_SETTINGS_SIZE];
+// word aligned: settings_check() reads it as ebics_settings_t; byte aligned, LTO merged two int32 reads into one
+// LDRD, which faults on an unaligned address on the Cortex-M3 (HardFault at every push of the display -> watchdog reset)
+static uint8_t staging[EBICS_SETTINGS_SIZE] __attribute__((aligned(4)));
 
 const ionc_info_t ionc_info = {
 	ION_FW_EBICS_LISHUI, 0, 0x0100, ION_LAYOUT_EBICS_V1, 1, EBICS_SETTINGS_SIZE,
