@@ -823,7 +823,8 @@ int main(void)
 			uint8_t ev = 0;
 			if (ui8_overcurrent) ev |= 1;
 			if (ui8_stall_limited) ev |= 2;
-			if (ui32_mv < (uint32_t) RS.battery_voltage_min && HAL_GetTick() > 2000) ev |= 4;
+			//MS.Voltage is set in the 16 Hz slow loop: 0 in the first passes (logged "undervoltage 0.0 V" at every start)
+			if (ui32_mv && ui32_mv < (uint32_t) RS.battery_voltage_min && HAL_GetTick() > 2000) ev |= 4;
 			if (ui8_throttle_fault) ev |= 8;
 			if (ui8_motor_temp_sensor_ok && MS.Temperature >= RS.motor_temp_threshold) ev |= 16;
 			if (ui8_int_temp_calibrated && MS.int_Temperature >= CONTROLLER_TEMPERATURE_THRESHOLD) ev |= 32;
@@ -858,7 +859,7 @@ int main(void)
 				if (i32_ma > diag_max.batt_ma_max) diag_max.batt_ma_max = i32_ma;
 				if (i32_ma < diag_max.batt_ma_regen) diag_max.batt_ma_regen = i32_ma;
 				if (i32_iq > diag_max.iq_max) diag_max.iq_max = i32_iq;
-				if (ui32_mv < diag_max.mv_min) diag_max.mv_min = ui32_mv;
+				if (ui32_mv && ui32_mv < diag_max.mv_min) diag_max.mv_min = ui32_mv;
 				if (ui32_mv > diag_max.mv_max) diag_max.mv_max = ui32_mv;
 				if (ui8_motor_temp_sensor_ok && MS.Temperature > diag_max.motor_temp_max) diag_max.motor_temp_max = MS.Temperature;
 				if (MS.int_Temperature > diag_max.ctrl_temp_max) diag_max.ctrl_temp_max = MS.int_Temperature;
@@ -3153,6 +3154,9 @@ int main(void)
 	}
 
 	int16_t internal_tics_to_speedx100 (uint32_t tics){
+		// no hall event for 1000 PWM cycles sets 65535 tics (TIM2 overflow) and the filter creeps towards it: that is
+		// standstill, not the slowest measurable speed (0.1..0.2 km/h on the display with a big wheel / low gear ratio)
+		if (tics > 32000) return 0;
 		return RS.wheel_circumference*50*3600/(6*RS.gear_ratio*tics);
 	}
 
