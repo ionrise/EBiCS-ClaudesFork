@@ -26,7 +26,7 @@ EVENTS = {1: "power on", 2: "reset", 3: "overcurrent", 4: "stall", 5: "undervolt
           0xFF: "SWD"}
 EV_VALUE = {2: lambda v: {1: "watchdog", 2: "software"}.get(v, str(v)), 3: lambda v: f"trip {v}",
             5: lambda v: f"{v / 10:.1f} V", 6: lambda v: f"ADC {v}", 7: lambda v: f"{v} C", 8: lambda v: f"{v} C",
-            10: lambda v: f"{v / 100:.1f} km/h"}
+            10: lambda v: "reverse rotation stopped" if v < 0 else f"{v / 100:.1f} km/h"}
 LIMITS = {1: "speed limit", 2: "temperature", 4: "low battery", 8: "stall"}
 SCOPE_STATES = ["off", "armed", "triggered", "done"]
 SCOPE_N = 256

@@ -238,6 +238,8 @@ uint8_t ionc_port_action(uint8_t action, const uint8_t *arg)
 
 // at start up, and again after a UART error (noise on the line): then only the receiver restarts, the session
 // with the display stays
+extern volatile uint8_t ui8_uart_error;
+
 void Ionrise_Init(void)
 {
 	static uint8_t started;
@@ -249,7 +251,7 @@ void Ionrise_Init(void)
 		ionc_init();
 	}
 	rx_tail = 0;
-	if (HAL_UART_Receive_DMA(&huart1, rx_ring, ION_RX_BUFF) != HAL_OK) Error_Handler();
+	if (HAL_UART_Receive_DMA(&huart1, rx_ring, ION_RX_BUFF) != HAL_OK) ui8_uart_error = 1;   // retry, never hang
 }
 
 void Ionrise_Service(void)

@@ -397,6 +397,8 @@ static void set_inj_channel(char state);
 void get_standstill_position();
 void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta);
 static void play_melody(void);
+static void display_uart_restart(void);
+extern volatile uint8_t ui8_uart_error;
 #ifdef SENSORLESS
 static void pid_measure(void);
 extern volatile uint8_t ui8_pid_rotate;
@@ -806,6 +808,10 @@ int main(void)
 		//With LTO the display and HAL functions are inlined here and would otherwise no longer act as one.
 		__asm volatile ("" ::: "memory");
 		HAL_IWDG_Refresh(&hiwdg);
+		if (ui8_uart_error && huart1.RxState == HAL_UART_STATE_READY && huart1.Lock == HAL_UNLOCKED) {
+			ui8_uart_error = 0;
+			display_uart_restart();   //after a UART error: restart the display reception (main loop context)
+		}
 
 		//diagnostics: scope commands, stack use, events on the rising edge of each condition, extremes
 		diag_poll();
@@ -821,8 +827,14 @@ int main(void)
 			if (ui8_int_temp_calibrated && MS.int_Temperature >= CONTROLLER_TEMPERATURE_THRESHOLD) ev |= 32;
 			if (ui8_phase_fault) ev |= 64;
 #ifdef SENSORLESS
-			static uint8_t ui8_sl_old = 0;
-			if (ui8_sl_old && !ui8_sensorless_running && MS.i_q_setpoint && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+			static uint8_t ui8_sl_old = 0, ui8_rev_old = 0;
+			if (ui8_rev_old != ui8_sensorless_reverse) {
+				//the observer turned backwards: current off until the rotor stopped (value -1 = reverse stop)
+				ui8_rev_old = ui8_sensorless_reverse;
+				diag_event(DIAG_EV_SENSORLESS_LOST, -1);
+				scope_trigger(DIAG_EV_SENSORLESS_LOST);
+			}
+			else if (ui8_sl_old && !ui8_sensorless_running && MS.i_q_setpoint && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
 				diag_event(DIAG_EV_SENSORLESS_LOST, (int16_t) (uint32_SPEEDx100_cumulated >> SPEEDFILTER));
 				scope_trigger(DIAG_EV_SENSORLESS_LOST);
 			}
@@ -2364,7 +2376,17 @@ int main(void)
 		ui8_UART_TxCplt_flag=1;
 	}
 
+	// UART error (noise / framing errors, typically while the display powers up): only noted here, the main loop
+	// restarts the reception. The display init used to run in this interrupt: HAL_UART_Receive_DMA() returned
+	// HAL_BUSY when the main loop was just inside HAL_UART_Transmit_DMA() (HAL lock), Error_Handler() hung in its
+	// endless loop and the watchdog reset the controller, a few times at every power-up with the display connected.
+	volatile uint8_t ui8_uart_error = 0;
 	void HAL_UART_ErrorCallback(UART_HandleTypeDef *UartHandle) {
+		(void) UartHandle;
+		ui8_uart_error = 1;
+	}
+
+	static void display_uart_restart(void) {
 #if (DISPLAY_TYPE & DISPLAY_TYPE_KINGMETER)
 		KingMeter_Init (&KM);
 #endif

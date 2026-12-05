@@ -32,6 +32,7 @@ DEG_30 = 357913941
 
 FINDINGS = Counter()
 FIXED_FIRMWARE = True     # False = behaviour before the fixes (for comparison)
+DIRECTION_SAFE = True     # sensorless start with the direction safety (False = fixed start time, no reverse guard)
 
 
 def finding(tag):
@@ -55,6 +56,10 @@ def w64(x, tag):
         finding("int64 overflow: " + tag)
         x = ((x + 2 ** 63) % 2 ** 64) - 2 ** 63
     return x
+
+
+def wrap32(x):
+    return ((x + 2 ** 31) % 2 ** 32) - 2 ** 31
 
 
 def sat32(x):
@@ -360,7 +365,7 @@ class Sensorless:
 
     def __init__(self, p):
         self.L, self.R, self.lam, self.gamma, self.offset = p["L"], p["R"], p["lam"], p["gamma"], p["offset"]
-        self.obs_cal_v = 15 << 8
+        self.obs_cal_v = (CAL_V * 1493) // 10 if FIXED_FIRMWARE else 15 << 8   # OBS_CAL_V of sensorless.c
         self.dT = p.get("dT", 13)
         self.x1 = self.x2 = 0
         self.teta = 0
@@ -379,13 +384,103 @@ class Sensorless:
         self.d0 = self.q0 = 0
         if FIXED_FIRMWARE:
             self.erps_counter = 0
+        # direction safety of sensorless.c (frequency ramp, hand-over check, reverse guard); False = start before it
+        self.safe = p.get("safe", DIRECTION_SAFE)
+        self.motor_dir = p.get("motor_dir", 1)      # i8_direction * i8_reverse_flag
+        self.run_dir = 1
+        self.obs_old = 0
+        self.obs_fwd = 0
+        self.back = 0
+        self.freq = 0
+        self.chk_prog = self.chk_ol = self.chk_delta = self.chk_n = self.chk_fail = 0
+        self.hold = 0
+        self.trips = 0
+        self.guard_trips = 0
 
     HANDOVER, RAMP = 1000, 1000
+    ACCEL, CHECK, RETRY, HOLD, SLOW, TRIPS = 671, 1024, 3, 4000, 1600, 2
+    CHECK_DELTA = 715827883 >> 12
+    REVERSE_LIMIT = 1 << 28
+
+    def check_clear(self):
+        self.chk_n = self.chk_prog = self.chk_ol = self.chk_delta = 0
+
+    def startup_safe(self, fw, target):
+        """sensorless_startup() with the direction safety."""
+        if self.running:
+            if self.handover < self.HANDOVER:
+                self.handover += 1
+                fw.i_d_setpoint = cdiv(self.d0 * (self.HANDOVER - self.handover), self.HANDOVER)
+            else:
+                fw.i_d_setpoint = 0
+            return
+        d = -1 if self.motor_dir < 0 else 1
+        t = target * d
+        if t <= 20:
+            self.trips = 0
+            if self.startup_counter:
+                fw.i_d_setpoint = 0
+                self.startup_counter = self.freq = 0
+                self.check_clear()
+            return
+        if self.hold:
+            if self.hold > 1:
+                self.hold -= 1
+            elif self.erps_counter >= self.SLOW:
+                self.hold = 0
+        if self.hold or self.trips >= self.TRIPS:
+            fw.i_d_setpoint = 0
+            self.startup_counter = self.freq = 0
+            self.check_clear()
+            self.teta = self.obs_angle
+            return
+        self.run_dir = d
+        cap = fw.ph_current_max >> 1
+        if cap < 105:
+            cap = min(fw.ph_current_max, 105)
+        self.i_start = min(t, cap)
+        fw.i_d_setpoint = cdiv(self.i_start * self.startup_counter, self.RAMP) if self.startup_counter < self.RAMP else self.i_start
+        step = self.ACCEL * self.freq if self.freq < self.STARTUP_CYCLES else self.ACCEL * self.STARTUP_CYCLES
+        self.teta = wrap32(self.teta + (step if d > 0 else -step))
+        if self.startup_counter < self.STARTUP_CYCLES:
+            self.startup_counter += 1
+        if self.freq < self.STARTUP_CYCLES:
+            self.freq += 1
+        handover = False
+        if True:
+            if -(1 << 30) < self.chk_prog < (1 << 30):
+                self.chk_prog += self.obs_fwd
+            self.chk_ol += step >> 4
+            self.chk_delta += wrap32(self.teta - self.obs_angle) >> 12
+            self.chk_n += 1
+            if self.chk_n >= self.CHECK:
+                mean = self.chk_delta >> 10
+                handover = (self.chk_prog > self.chk_ol + (self.chk_ol >> 1) and self.chk_prog > (1 << 28)) or                            (self.freq >= self.STARTUP_CYCLES and self.chk_prog > (self.chk_ol >> 1)
+                            and -self.CHECK_DELTA < mean < self.CHECK_DELTA)
+                self.check_clear()
+                if not handover and self.freq >= self.STARTUP_CYCLES:
+                    self.chk_fail += 1
+                    if self.chk_fail >= self.RETRY:
+                        self.chk_fail = 0
+                        self.freq = 0
+        if handover:
+            old, new = self.teta, self.obs_angle
+            dd, q = change_frame(fw.u_d, fw.u_q, old, new)
+            fw.pi_id.integral = fw.pi_id.out = -(dd << fw.pi_id.shift)
+            fw.pi_iq.integral = fw.pi_iq.out = q << fw.pi_iq.shift
+            fw.id_fil, fw.iq_fil = change_frame(fw.id_fil, fw.iq_fil, old, new)
+            self.d0, self.q0 = change_frame(fw.i_d_setpoint, 0, old, new)
+            self.handover = 0
+            self.teta = new
+            self.running, self.startup_counter = 1, 0
+            self.freq = self.chk_fail = self.back = 0
 
     def startup(self, fw, target):
         """Src/sensorless.c sensorless_startup(): I/f open loop + bumpless hand-over (fixed) or voltage ramp (legacy)."""
         if self.passive:
             return
+        if FIXED_FIRMWARE and self.safe:
+            return self.startup_safe(fw, target)
         if not FIXED_FIRMWARE:
             if self.running:
                 return
@@ -405,7 +500,10 @@ class Sensorless:
                 fw.i_d_setpoint = 0
             return
         if target > 20 or target < -20:
-            self.i_start = min(abs(target), fw.ph_current_max)
+            cap = fw.ph_current_max >> 1                # open loop current: at most half the phase current, >= ~4 A
+            if cap < 105:
+                cap = min(fw.ph_current_max, 105)
+            self.i_start = min(abs(target), cap)
             fw.i_d_setpoint = cdiv(self.i_start * self.startup_counter, self.RAMP) if self.startup_counter < self.RAMP else self.i_start
             step = self.STARTUP_STEP if target > 0 else -self.STARTUP_STEP
             self.teta = ((self.teta + step + 2 ** 31) % 2 ** 32) - 2 ** 31
@@ -459,7 +557,21 @@ class Sensorless:
         vb = w64(-ub * vbat_raw * self.obs_cal_v, "obs v_beta") >> 11
         ea, eb = self.observer(va, vb, -ia_c * (CAL_I << 8), -ib_c * (CAL_I << 8))
         self.obs_angle = ((atan2_q31(ea, -eb) + self.offset + 2 ** 31) % 2 ** 32) - 2 ** 31
+        dlt = wrap32(self.obs_angle - self.obs_old) >> 4
+        self.obs_old = self.obs_angle
+        self.obs_fwd = dlt if self.run_dir > 0 else -dlt
         if self.running or self.passive:
+            self.teta = self.obs_angle
+            if self.safe and self.running and not self.passive:
+                self.back = max(0, self.back - self.obs_fwd)
+                if self.back > self.REVERSE_LIMIT:
+                    self.running = 0
+                    self.hold = self.HOLD
+                    self.back = self.startup_counter = self.freq = 0
+                    self.check_clear()
+                    self.trips = min(255, self.trips + 1)
+                    self.guard_trips += 1
+        elif self.safe and self.hold:
             self.teta = self.obs_angle
         if self.erps_counter < self.STALL:
             self.erps_counter += 1

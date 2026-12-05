@@ -34,9 +34,25 @@
 #ifndef OBS_ANGLE_OFFSET
 #define OBS_ANGLE_OFFSET 238609294L
 #endif
-#define STARTUP_STEP     2684354     // open loop angle step per FOC cycle
-#define STARTUP_CYCLES   4000        // FOC cycles of open loop before the observer takes over
+#define STARTUP_ACCEL    671         // open loop: angle step increase per FOC cycle (frequency ramp)
+#define STARTUP_CYCLES   4000        // FOC cycles of the frequency ramp = earliest hand-over to the observer
+#define STARTUP_STEP     (STARTUP_ACCEL * STARTUP_CYCLES)  // open loop angle step per FOC cycle after the ramp (9.9 Hz el)
 #define STARTUP_RAMP     1000        // FOC cycles to ramp the open loop current up
+// Direction safety. The observer can lock onto a wrong angle at low speed (R / flux of the settings not matching the
+// motor: the R*i error looks like a back-EMF): the current vector then turns backwards and drags the rotor with it,
+// for ever (simulation: tools/sensorless_dir_sim.py). Three things keep the motor from ever running backwards:
+// 1. hand-over only when the observer has followed the open loop field (or the rotor already turns forwards faster)
+// 2. closed loop: if the observer angle goes back 360 deg el (from the furthest point reached), the current is
+//    switched off until the rotor has stopped; after REVERSE_TRIPS of these no new start until the throttle is released
+// 3. the open loop only turns the field in the set motor direction (a regen request at standstill used to turn it
+//    backwards)
+#define CHECK_CYCLES     1024        // FOC cycles per hand-over check
+#define CHECK_RETRY      3           // failed checks after the ramp: the rotor did not follow, the frequency ramp restarts
+#define CHECK_DELTA      (715827883L >> 12)   // mean open loop - observer angle must be within +-60 deg (angle >> 12)
+#define REVERSE_LIMIT    (1L << 28)  // backward travel of the observer angle that stops the motor: 360 deg el (angle >> 4)
+#define HOLD_CYCLES      4000        // FOC cycles without current after a reverse stop (0.25 s) ...
+#define SLOW_CYCLES      1600        // ... and until the observer has seen no electric turn for 0.1 s
+#define REVERSE_TRIPS    2           // reverse stops in a row before the motor stays off until the throttle is released
 #define HANDOVER_CYCLES  1000        // FOC cycles to fade from open loop current to the requested current
 #define STALL_CYCLES     10000       // FOC cycles without a full electric revolution = stalled
 // observer time step = one FOC period: x += x_dot * Ts, Ts = 1/15779 s = OBS_DT_K / 2^28
@@ -53,6 +69,8 @@ extern PI_control_t PI_iq;
 extern PI_control_t PI_id;
 extern q31_t q31_i_q_fil;
 extern q31_t q31_i_d_fil;
+extern int8_t i8_direction, i8_reverse_flag;
+extern volatile uint8_t ui8_pid_state;
 
 q31_t q31_teta_obs = 0;
 volatile uint8_t ui8_sensorless_running = 0;
@@ -68,6 +86,17 @@ static q31_t erps_cumulated = STALL_CYCLES << 4;
 static q31_t angle_old = 0;
 static q31_t sin_delay = 0, cos_delay = 2147483647;
 static long long x1 = 0, x2 = 0;
+static int8_t run_dir = 1;                  // set motor direction (+-1); the reverse guard watches against it
+static q31_t obs_old = 0;                   // observer angle of the last cycle
+static int32_t obs_fwd = 0;                 // observer angle change of the last cycle in run_dir (angle >> 4)
+static int32_t back = 0;                    // backward travel of the observer angle from its furthest point (angle >> 4)
+static q31_t freq_counter = 0;              // FOC cycles of the open loop frequency ramp
+static int32_t chk_prog = 0, chk_ol = 0, chk_delta = 0;   // hand-over check: observer / open loop progress, angle sum
+static uint16_t chk_n = 0;
+static uint8_t chk_fail = 0;
+static uint16_t hold = 0;                   // > 0: no current after a reverse stop
+static uint8_t trips = 0;                   // reverse stops since the throttle was last released
+volatile uint8_t ui8_sensorless_reverse = 0; // reverse stops since power-up (diagnostics)
 
 // atan(i/100) for i = 0..100, 45 deg = 16384
 static const uint16_t LUT_atan[101] = {
@@ -152,6 +181,17 @@ void sensorless_reset(void)
 	erps_counter = 0;              // was STALL_CYCLES: the first call then reported a stall at once
 	x1 = 0;
 	x2 = 0;
+	freq_counter = 0;
+	chk_n = 0; chk_prog = chk_ol = chk_delta = 0; chk_fail = 0;
+	back = 0;
+	hold = 0;
+	trips = 0;
+}
+
+static void check_clear(void)
+{
+	chk_n = 0;
+	chk_prog = chk_ol = chk_delta = 0;
 }
 
 // a vector given in the firmware dq frame at angle 'from' expressed in the frame at angle 'to'
@@ -178,18 +218,67 @@ void sensorless_startup(MotorState_t* MS_FOC, int16_t target)
 		else MS_FOC->i_d_setpoint = 0;
 		return;
 	}
-	if (target > 20 || target < -20) {
+	int8_t dir = (i8_direction * i8_reverse_flag) < 0 ? -1 : 1;
+	int32_t t = (int32_t)target * dir;          // > 0: motoring in the set direction, < 0: regen
+	if (t <= 20) {
+		trips = 0;                               // released: the next request may start again
+		if (startup_counter && !(ui8_pid_state >= 1 && ui8_pid_state <= 3)) {
+			MS_FOC->i_d_setpoint = 0;            // an open loop start was interrupted: no current
+			startup_counter = 0;
+			freq_counter = 0;
+			check_clear();
+		}
+		return;                                  // regen at standstill: never turn the field backwards
+	}
+	if (hold) {
+		// after a reverse stop: no current while the rotor runs down (the observer is right without current)
+		if (hold > 1) hold--;
+		else if (erps_counter >= SLOW_CYCLES) hold = 0;
+	}
+	if (hold || trips >= REVERSE_TRIPS) {
+		MS_FOC->i_d_setpoint = 0;
+		startup_counter = 0;
+		freq_counter = 0;
+		check_clear();
+		q31_teta_obs = q31_obs_angle;            // zero current in the rotor frame; the next start begins at the rotor
+		return;
+	}
+	{
 		// current controlled open loop (I/f, like the hall autodetect): rotate the angle, regulate i_d,
 		// q current 0. The old fixed voltage ramp gave motor dependent currents.
-		int32_t t = target > 0 ? target : -target;
+		run_dir = dir;
 		// open loop current at most half the phase current (at least ~4 A): with 18 A (20 A setting) the observer
 		// missed the hand-over about every second start on the real motor, with 10 A every start worked
 		int32_t cap = RS.ph_current_max >> 1;
 		if (cap < 105) cap = RS.ph_current_max < 105 ? RS.ph_current_max : 105;
 		i_start = t < cap ? t : cap;
 		MS_FOC->i_d_setpoint = (startup_counter < STARTUP_RAMP) ? (i_start * startup_counter) / STARTUP_RAMP : i_start;
-		q31_teta_obs += (target > 0) ? STARTUP_STEP : -STARTUP_STEP;
-		if (++startup_counter > STARTUP_CYCLES) {
+		// frequency ramp: the field starts slowly and speeds up, so a heavy rotor (rider, bike) can follow from
+		// standstill (the field used to jump to 9.9 Hz el: the rotor slipped and the observer had no valid angle)
+		int32_t step = (freq_counter < STARTUP_CYCLES) ? STARTUP_ACCEL * freq_counter : STARTUP_STEP;
+		q31_teta_obs += (dir > 0) ? step : -step;
+		if (startup_counter < STARTUP_CYCLES) startup_counter++;
+		if (freq_counter < STARTUP_CYCLES) freq_counter++;
+		// hand-over check every CHECK_CYCLES: after the ramp the observer must have followed the open loop angle (mean
+		// difference within +-60 deg, at least half its travel); at any time a rotor that turns forwards 1.5x faster
+		// than the field and at least one electric turn per check (15 Hz el, the observer is reliable) takes over at once
+		uint8_t handover = 0;
+		{
+			if (chk_prog < (1L << 30) && chk_prog > -(1L << 30)) chk_prog += obs_fwd;
+			chk_ol += step >> 4;
+			chk_delta += (q31_t)((uint32_t)q31_teta_obs - (uint32_t)q31_obs_angle) >> 12;
+			if (++chk_n >= CHECK_CYCLES) {
+				int32_t mean = chk_delta >> 10;
+				handover = (chk_prog > chk_ol + (chk_ol >> 1) && chk_prog > (1L << 28)) ||
+				           (freq_counter >= STARTUP_CYCLES && chk_prog > (chk_ol >> 1) && mean < CHECK_DELTA && mean > -CHECK_DELTA);
+				check_clear();
+				if (!handover && freq_counter >= STARTUP_CYCLES && ++chk_fail >= CHECK_RETRY) {
+					chk_fail = 0;
+					freq_counter = 0;            // the rotor did not follow: start the frequency ramp again
+				}
+			}
+		}
+		if (handover) {
 			// bumpless hand-over: express voltages, filtered currents and current setpoints in the observer
 			// frame, so nothing jumps in the stator frame (without this: 100+ A current spike in the simulation)
 			q31_t d, q;
@@ -207,6 +296,9 @@ void sensorless_startup(MotorState_t* MS_FOC, int16_t target)
 			q31_teta_obs = to;
 			ui8_sensorless_running = 1;
 			startup_counter = 0;
+			freq_counter = 0;
+			chk_fail = 0;
+			back = 0;
 		}
 	}
 }
@@ -240,9 +332,28 @@ void sensorless_observe(q31_t u_alpha, q31_t u_beta, q31_t i_alpha, q31_t i_beta
 	ua_prev = u_alpha;
 	ub_prev = u_beta;
 	q31_obs_angle = atan2_q31(e_a, -e_b) + RS.obs_angle_offset;
+	{
+		int32_t d = (q31_t)((uint32_t)q31_obs_angle - (uint32_t)obs_old) >> 4;   // shortest way, +-180 deg
+		obs_old = q31_obs_angle;
+		obs_fwd = run_dir > 0 ? d : -d;
+	}
 	if (ui8_sensorless_running) {
 		q31_teta_obs = q31_obs_angle;
+		// reverse guard: backward travel since the furthest point reached; forward motion takes it back to 0
+		back -= obs_fwd;
+		if (back < 0) back = 0;
+		if (back > REVERSE_LIMIT) {
+			ui8_sensorless_running = 0;          // current off (q setpoint 0, d setpoint 0 in the hold)
+			hold = HOLD_CYCLES;
+			back = 0;
+			startup_counter = 0;
+			freq_counter = 0;
+			check_clear();
+			if (trips < 255) trips++;
+			ui8_sensorless_reverse++;
+		}
 	}
+	else if (hold) q31_teta_obs = q31_obs_angle;
 
 	// electrical speed: count FOC cycles per electric revolution (angle crossing +-180 deg)
 	if (erps_counter < STALL_CYCLES) erps_counter++;

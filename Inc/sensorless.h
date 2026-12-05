@@ -18,6 +18,7 @@
 extern q31_t q31_teta_obs;                    // estimated rotor angle, pass to FOC_calculation
 extern volatile uint8_t ui8_sensorless_running; // 0 = open loop start / stopped, 1 = observer in control
 extern volatile q31_t q31_erps_filtered;      // FOC cycles per electrical revolution (filtered)
+extern volatile uint8_t ui8_sensorless_reverse; // times the reverse guard stopped the motor since power-up
 
 void sensorless_reset(void);                                         // call when PWM is switched on
 void sensorless_startup(MotorState_t* MS_FOC, int16_t target);       // call after the PI control, before inverse Park
