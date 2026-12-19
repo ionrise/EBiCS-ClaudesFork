@@ -5,24 +5,31 @@
 | Controller | Chip | Firmware | Set up with |
 |---|---|---|---|
 | **Lishui** (LSW) | STM32F103 | EBiCS (field oriented control) | PC setup app, **Android app**, or **any phone's browser with an ESP32-C3** |
-| **Kunteng** (KT S06S, S12S, KT36/48 ...) | STM8S105 | open source KT firmware (casainho's, with bug fixes) | PC setup app *(coming in the next version, see [Kunteng](#kunteng-controllers))* |
+| **Kunteng** (KT S06S, S12S, KT36/48 ...) | STM8S105 | open source KT firmware (casainho's, with bug fixes) | [PC setup app](#kunteng-controllers) |
 
 Both are programmed with the same cheap **ST-Link V2**. Lishui controllers can also be set up **wirelessly** with a
 3 EUR **ESP32-C3** board instead of the ST-Link (see [ESP32-C3 wireless flasher](#esp32-c3-wireless-flasher)).
 
-A fork of [EBiCS/EBiCS_Firmware](https://github.com/EBiCS/EBiCS_Firmware), the open source FOC firmware for
-Lishui e-bike controllers (STM32F103). For Lishui this fork adds a **simple setup app with a step-by-step first-setup
-wizard**, fixes a number of **firmware bugs**, adds **two more display protocols**, an experimental
-**sensorless** mode, **speed + motor temperature on one wire**, **custom battery voltages with soft current ramps**, **field weakening**,
-and an **Android app** that does the whole setup from a phone with an ST-Link V2 on USB OTG.
-Both apps also set up **Kunteng (KT) controllers** (STM8S105) with the open source KT firmware in
-[`kunteng/`](kunteng/README.md): choose Lishui or Kunteng on the start screen.
+This fork of [EBiCS](https://github.com/EBiCS/EBiCS_Firmware) adds **hybrid Hall and flux observer control**,
+**automatic motor learning**, a **triggered oscilloscope** and an **offline motor simulator** for Lishui.
+The instructions below describe the Windows app on the `master` branch. Kunteng, Android and ESP32 have separate workflows.
 
-> Use at your own risk, like upstream EBiCS. Unlocking the chip erases the original factory firmware for good.
-> Test with the wheel lifted before riding.
+**Try it without a controller.** [Download the project ZIP](https://github.com/ionrise/EBiCS-ClaudesFork/archive/refs/heads/master.zip),
+extract the whole folder and run [IonRiseSetApp.exe](IonRiseSetApp.exe) from its root. Choose **Lishui**, then **Continue**.
+Open **Oscilloscope → Trip 1** for a recorded overcurrent or **Motor simulator → Compare PI** for a virtual test.
+Neither action needs an ST-Link, a motor or a Python installation.
+
+> **Bench testing required.** Hybrid control and sensorless learning are experimental. The latest changes have
+> been tested in software. A recorded unloaded-wheel overcurrent remains under investigation. A clean simulation
+> does not establish that the bike is safe to ride. Unlocking a protected chip erases the factory firmware.
 
 ## Contents
 
+- [Hybrid control](#hybrid-control)
+- [Automatic motor learning](#automatic-motor-learning)
+- [Profiles and controller readback](#profiles-and-controller-readback)
+- [Oscilloscope](#oscilloscope)
+- [Motor simulator](#motor-simulator)
 - [What's different from upstream](#whats-different-from-upstream)
 - [Android app (setup from a phone)](#android-app-setup-from-a-phone)
 - [ESP32-C3 wireless flasher](#esp32-c3-wireless-flasher)
@@ -39,7 +46,7 @@ Both apps also set up **Kunteng (KT) controllers** (STM8S105) with the open sour
 
 ### 1. IonRiseSetApp (EBiCS setup app)
 
-`IonRiseSetApp.bat` starts a Python app (`setup_app/`) that replaces the Java configurator for normal use:
+Run **`IonRiseSetApp.exe`** on Windows. The source launcher is `IonRiseSetApp.bat` (`setup_app/`, Python 3).
 
 | Page | What it does |
 |---|---|
@@ -47,6 +54,8 @@ Both apps also set up **Kunteng (KT) controllers** (STM8S105) with the open sour
 | **Settings** | Basic / Advanced / Expert tabs, every setting explained (hover), import of old Java `.ini` files, profiles |
 | **Install firmware** | Build and flash with one click, or re-flash the last build |
 | **Live data** | Battery voltage, speed, assist level, throttle, brake, motor and battery current, PAS and hall counters, calibration state, hall angle check - read live from the controller over the ST-Link |
+| **Oscilloscope** | Read a triggered capture over SWD, inspect the bundled example or open a scope CSV |
+| **Motor simulator** | Compare two current controllers at a fixed electrical speed without writing to hardware |
 | **Tools** | Connection check, chip lock state, unlock, show the generated `config.h` |
 
 The motor calibration runs **over the ST-Link** (a small "setup mailbox" in the firmware): no USB-UART adapter,
@@ -82,26 +91,12 @@ The old Java configurator still works (labels and tooltips improved, batch files
 
 Both are new and not yet tested on many devices - please report results.
 
-### 4. Sensorless motors (experimental)
+### 4. Motor control on Lishui
 
-Tick **"Sensorless motor (no hall sensors)"** in the app. This builds the firmware with the flux observer from the
-EBiCS [Sensorless_VESC](https://github.com/EBiCS/EBiCS_Firmware/tree/Sensorless_VESC) branch (`Src/sensorless.c`):
-open loop start, then the observer estimates the rotor angle; its speed feeds display speed, speed limit and
-standstill detection. The motor parameters (inductance, resistance, flux linkage, observer gain, angle offset) are in
-**Settings > Expert**; the defaults are the values tuned in that branch. The atan2 of the branch was replaced by an
-overflow-safe version (error < 0.06 deg). Hall calibration and the gearing measurement are skipped for sensorless motors.
-Test with the wheel lifted and low current first.
-
-**Motor measurement (sensorless setup step):** instead of guessing the parameters, the wizard (PC and phone) installs
-a measuring firmware for a minute (`PARAM_ID` build, prebuilt as `paramid_sensorless` for the phone), which measures:
-- resistance: d current into the standing rotor at two levels, R = dU / dI (the dead time error cancels)
-- inductance: a 1 kHz sine voltage on the d axis at two current levels, |Z| = dU / dI, L = sqrt(Z^2 - R^2) / w
-- flux linkage: the field is turned open loop up to 20 electrical rev/s, then the current is controlled to 0: the
-  voltage is the back-EMF alone, flux = U / w
-
-The values go into the settings (observer units) and the normal firmware is installed again. Checked with the motor
-model of `tools/motor_sim.py` (direct drive and geared motor: R and L within 2 %, flux within 5 %). Wheel lifted:
-the motor turns for a few seconds.
+The PC wizard starts with a Hall-capable build. [Automatic motor learning](#automatic-motor-learning)
+selects the final build. Pure sensorless operation uses an open-loop start followed by the flux observer in
+[`Src/sensorless.c`](Src/sensorless.c), derived from [Sensorless_VESC](https://github.com/EBiCS/EBiCS_Firmware/tree/Sensorless_VESC).
+The desktop app has no manual sensorless checkbox.
 
 ### 5. Speed sensor and motor temperature on one wire
 
@@ -182,7 +177,7 @@ offers to install them). Not tested on a real KT controller yet: test with the w
 
 ## Android app (setup from a phone)
 
-`android_app/` is a Flutter app (**IonRiseSetApp** APK) with the same first-setup wizard as the desktop app, plus
+`android_app/` is a Flutter app (**IonRiseSetApp** APK) with its own setup wizard,
 Settings, Live data and Tools. It talks to an **ST-Link V2** plugged into the phone with a **USB OTG adapter**
 (own ST-Link driver, no other app needed) and flashes **prebuilt firmware** that ships inside the APK: one per
 display protocol, each for hall sensor and sensorless motors. Your settings go into the runtime settings block.
@@ -247,10 +242,12 @@ version of this repository.** How it works:
 2. An ARM compiler: [STM32CubeIDE](https://www.st.com/en/development-tools/stm32cubeide.html) **or**
    [System Workbench for STM32](https://www.st.com/en/development-tools/sw4stm32.html) (Ac6). The app finds them by
    itself (it even unpacks System Workbench's compiler zip).
-3. [Python 3](https://www.python.org/downloads/) - during installation tick **"Add python.exe to PATH"**
+3. [Python 3](https://www.python.org/downloads/) is only required to run the Python source or rebuild the EXE.
 4. This repository: *Code -> Download ZIP* and unpack, or `git clone https://github.com/ionrise/EBiCS-ClaudesFork.git`
 
-The **Home** page of the app shows with green ticks which of these it found.
+**Home** checks for CubeProgrammer, the ARM compiler and make. The EXE bundles the Python runtime.
+Keep it next to `Src/`, `Inc/`, `make/` and `setup_app/`. The PC uses the ARM tools to read ELF symbols
+as well as to build firmware. Keep the matching `setup_app/last_flashed.elf` after installation.
 
 ## Wiring the ST-Link
 
@@ -269,36 +266,146 @@ The Lishui programming plug (white, 4 pins) usually has these colours - **check 
 
 ## First setup, step by step
 
-1. Wire the ST-Link, plug it into USB, switch the controller on, **lift the wheel**.
-2. Double-click **`IonRiseSetApp.bat`** and click **Start first setup**.
-3. **Connect** - the page checks every 2 seconds until the controller answers.
-4. **Unlock** - a new controller is read-protected. Tick the box and click *Unlock chip* (this erases the original
-   firmware), then switch the controller off and on.
-5. **Your bike** - display protocol, battery, wheel size, speed limit, motor and battery current, pedal sensor,
-   torque sensor, throttle, EU legal mode. Hover over a question for help.
-6. **Install** - builds the firmware for your answers and flashes it (about a minute).
-7. **Motor calibration** - confirm the wheel can spin freely, click *Start calibration*:
-   - *Finding the hall sensor positions* - the motor turns slowly 3 turns BACKWARDS, then 3 forward and may click
-     (about 11 s). Every hall edge is measured in both directions: the rotor lags the field (friction) and the
-     sensors switch late in the direction of travel, both with the opposite sign backwards, so the average is
-     the true position and the difference shows how good the measurement is (shown after the calibration)
-   - *Measuring the motor speed* - the wheel spins up to full speed (can take a few minutes)
-   - *Wait until the wheel has stopped* - the app waits until the hall sensors stop changing
-   - The six hall angles are checked (they should be about 60 degrees apart)
-8. **Motor direction** - did the motor first turn backwards, then forwards during the calibration? If not, the
-   app reverses the direction.
-9. **Gearing** - mark the tyre, click *Start measuring*, turn the wheel **backwards** by hand exactly 3 turns, click
-   *Done*. This sets "pole pairs x gear ratio", which makes the displayed speed and the speed limit correct.
-10. **Update** - if steps 8 or 9 changed something, the firmware is installed again (the calibration is kept).
-11. **Test** - change the assist level on the display, twist the throttle, pull a brake, turn the pedals. Each gets a tick.
+1. Check the [hardware and tools](#what-you-need) and [SWD wiring](#wiring-the-st-link). Secure the bike with
+   the driven wheel clear. Calibration can spin the motor in both directions and accelerate the wheel to full speed.
+   Follow the clearance instructions in the wizard, including the chain precaution for direct drive.
+2. Open **IonRiseSetApp.exe → Lishui → Continue**. Check **Home**, then click **Start first setup**.
+   If a compatible controller already has settings you need, [read them first](#profiles-and-controller-readback).
+3. **Connect** checks the link. **Unlock** is only for a protected controller. Read the erase warning before proceeding.
+4. Under **Your bike**, select the correct display, battery limits, wheel size, current limits and inputs.
+   Configure speed and temperature sensing on the next page. Check the selected profile before installing.
+5. **Install** builds and writes the Hall-capable firmware. Keep power and the ST-Link connected throughout learning.
+6. In **Motor calibration**, confirm the clearance check and click **Start calibration** once.
+   Follow [the learning sequence](#automatic-motor-learning). Keep the throttle released and the pedals still.
+7. Check **Motor direction** using the wizard's prompt for the detected mode. For Hall gearing, mark the tyre,
+   click **Start measuring**, turn the wheel backwards exactly three revolutions by hand and click **Done**.
+   Without Halls, enter **Pole pairs x gear ratio** manually or configure an external speed input.
+8. Let the wizard reinstall if direction or gearing changed. Check brake, throttle, PAS, speed and temperatures
+   on **Live data**. Stop on any unexpected motion, fault or overcurrent. [Read the trace](#oscilloscope)
+   before resetting or rearming.
 
-Then lower the wheel and do a careful first ride.
+## Hybrid control
+
+At startup and low speed the controller uses the Hall sensors. A flux observer estimates the rotor angle in
+parallel from the motor model, applied voltage and measured current. The controller learns the angle offset
+against the Halls. It needs a valid flux estimate and at least 8,192 eligible learning cycles before handover.
+
+The **Hall + mode** and **Observer %** views on the scope show how the handover works.
+
+| Mode | Meaning | What to look for |
+|---|---|---|
+| 0 | Hall control | Normal at low speed. Observer weight can still be fading out. |
+| 1 | Handover or observer control | Above 50 electrical Hz, angles must agree within 20° for 512 consecutive control cycles. Weight then rises to 100% over about 16 ms. |
+| 2 | Hall loss while on the observer | Continued operation requires full observer weight before loss and speed above 25 electrical Hz. Recovery checks consecutive adjacent Hall sectors in one direction. |
+| 3 | Drive inhibited | The controller cannot rely on the angle. PWM is disabled. |
+
+With valid Halls, the controller returns towards Hall control below 35 electrical Hz or after a sustained
+angle disagreement over 45°. **Electrical Hz** counts electrical revolutions per second. For example,
+wheel RPM = electrical Hz × 60 / (pole pairs × gear ratio). Mode 2 is a response to a fault during rotation.
+A motor that starts without Halls uses a separate sensorless build.
+
+## Automatic motor learning
+
+The **Windows First setup wizard** coordinates the builds over ST-Link. Keep the app open. A display alone
+cannot install the alternative build. Check the Hall plug first. Unplugged sensors can look like an unsensored motor.
+
+1. The controller measures winding resistance at two current levels and inductance using a 1 kHz excitation.
+   It derives the proportional and integral gains for both current axes. The gain calculation uses the higher
+   of measured bus voltage and the profile's full-charge voltage. The measurements themselves use actual voltage.
+2. The motor sweeps three **electrical** turns in each direction, backwards first according to the direction setting.
+   The controller records which Hall transitions it saw in each pass.
+3. The next step depends on the scan result.
+
+| Scan result | What happens next |
+|---|---|
+| Six transitions in both directions | The firmware averages the forward and reverse edge angles, stores the Hall calibration and measures the speed constant (KV). It stays in hybrid mode. |
+| Both sweeps complete with no edges, both masks empty and the input pins idle at 000 or 111 | After checking the fault and idle signals again, the PC installs a temporary measurement build. The motor spins again to measure resistance, inductance and flux linkage. A successful measurement allows the PC to install the final sensorless build and save the profile. |
+| Partial transitions, interrupted scan, invalid measurement or protection trip | Learning stops. Inspect wiring, brake input and fault data. A generic calibration failure cannot select sensorless mode. |
+
+The temporary measurement image disables ordinary propulsion. If installation stops there, resolve the fault
+and return to the wizard's **Install** step. The final sensorless build needs valid measurements.
 
 ## Changing settings later
 
-Settings -> change -> **Save + install firmware**. Your settings are stored in `setup_app/my_bike.json` (not in git).
-Use *Export profile* to keep a copy. Old Java configurator files can be imported (*Import old Java settings*).
-On the phone: Settings -> **Write to controller** (see [Android app](#android-app-setup-from-a-phone)).
+### Profiles and controller readback
+
+- **Settings → Read** retrieves the active Lishui RAM settings and effective PI gains over ST-Link. The app
+  checks the firmware against the saved ELF and validates the settings checksum. Review the summary, then name
+  a new local profile. On older builds check the current scale inherited from the active profile. Display protocol
+  and other compile-only options also come from the profile.
+- Use the **Profile** list to switch bikes. **New** starts from defaults. **Save as...** copies current edits.
+  **Rename** changes a saved profile's name. **Original** uses `setup_app/my_bike.json` for Lishui.
+  Named profiles live in `setup_app/profiles/lishui/` or `setup_app/profiles/kunteng/`. Back them up before replacing the folder.
+- **Save** only changes local settings. **Export profile** and **Import JSON** move profiles between PCs.
+  **Save + install firmware** builds and flashes the selected settings. **Install last build again** reuses
+  the previous binary, which may belong to another profile.
+- For phone settings see [Android app](#android-app-setup-from-a-phone).
+
+## Oscilloscope
+
+**Offline:** choose **Trip 1** for the bundled [unloaded-wheel capture](setup_app/trip1.csv), or **Open CSV**
+for a saved scope file. For older CSV files without timing and scale metadata, select the original sampling
+interval and a profile with the correct current calibration first.
+
+**With a controller:** use the matching `setup_app/last_flashed.elf` and the ST-Link. This is a triggered
+recorder. Click **Read** to refresh the state and fetch available samples.
+
+1. **Read** before **Arm**. The firmware arms at boot. If a trace is already present, use **Export CSV**
+   before resetting, removing power or rearming. **Arm** replaces the controller's previous recording.
+2. Select an interval and click **Arm** for a fresh capture. At the standard PWM rate, **1x** covers about
+   16 ms, **8x** about 130 ms (hybrid default), and **16x** about 260 ms. Use 1x for fast current changes
+   and 8x for the lead-up to a handover.
+3. The first fault can trigger the capture automatically, including overcurrent, stall, throttle fault or
+   Hall loss. **Trigger** requests a manual capture while armed. It sends no motor command.
+4. Click **Read** again. **Triggered** means post-trigger samples are pending. If PWM stops, a partial trace
+   may be all that is available. Save it before any further test. **Done** means the buffer is complete.
+5. Hover for values, use the mouse wheel to zoom around the cursor, and double-click to reset the zoom.
+   Switch between **Angle**, **Hall + mode**, **Observer %** and **Raw counts** on a hybrid trace.
+
+A full capture has 256 samples. The first 64 precede the trigger. **0 ms** marks the trigger sample, with
+timing resolution set by the selected interval. Pauses in PWM sampling can disappear from the time axis.
+The top traces are filtered torque-axis current **Iq** and direct-axis current **Id**. Overcurrent protection
+checks instantaneous phase currents over four consecutive control cycles. A low Iq on the graph can therefore
+coexist with a phase overcurrent. PWM shutdown can itself change the recorded mode at the trigger.
+
+On builds with trip diagnostics, the panel also lists up to three events with raw and filtered throttle ADC,
+idle offset, mapped current request, PI target and PWM cycles. Save these details separately from the trace CSV.
+
+## Motor simulator
+
+**Motor simulator** runs entirely on the PC. It uses the profile's phase and battery limits, ramp and full-charge
+voltage. Check the example motor values against your motor before comparing results. This model uses
+38 mA per ADC count and a fixed electrical speed.
+
+| Input | Meaning |
+|---|---|
+| R, L, Flux | Phase resistance in mΩ, inductance in µH and flux linkage in mWb |
+| Bus, Speed | Present DC bus voltage in V and electrical frequency in Hz |
+| Step, Ramp | Positive Iq request in A and time in ms to ramp from zero to the profile's full phase current |
+| Angle | Simulated rotor angle error applied at 0 ms in electrical degrees |
+| Kp, Ki | Manual proportional and integral gains, used on both axes |
+
+**Compare PI** runs the manual and calculated gains against the same inputs. Hover over the plots to inspect
+the result. The view selector offers **Phase peaks**, **Iq / Id**, **Battery** and **Duty %**. Check phase
+peaks and the trip status as well as how closely Iq tracks the request. **Export CSV** saves the simulation
+series for analysis. These files have a different layout from oscilloscope captures.
+
+### Worked example at 500 electrical Hz
+
+1. Use a 10S profile with 42 V full charge, 28 A phase current and 18 A battery current. Click **PI2 example**.
+   Check R = 55 mΩ, L = 71 µH, flux = 10.46 mWb, bus = 33.2 V, step = 10 A, ramp = 300 ms and angle = 0°.
+2. Enter **106 / 5** as manual Kp / Ki. Start at **120 Hz** and click **Compare PI**. The automatic calculation
+   gives **107 / 5** for these inputs. These values are specific to this example.
+3. Change speed to **500 Hz** and compare again. The model needs about **33.49 V** phase peak but has only
+   **18.91 V** available. Both runs can trip during initialization, before the current step. Changing PI gains
+   cannot make up that voltage difference.
+4. **95% Hz** sets the simulation speed to 95% of the estimated frequency ceiling at Id = 0, rounded down.
+   Here the ceiling is 278.8 Hz and the button selects **264 Hz**. This changes only the simulation.
+5. Return to **120 Hz** and try **Angle +60°** to see how an angle error can produce a current spike.
+   This is a hypothetical disturbance. It does not identify the cause of the recorded Trip 1 event.
+
+The model assumes an ideal rotor angle apart from the selected step. It does not reproduce wheel mechanics,
+Hall faults, hybrid switching or field weakening. The comparison never sends gains to the controller.
 
 ## Display protocols
 
@@ -313,6 +420,7 @@ On the phone: Settings -> **Write to controller** (see [Android app](#android-ap
 | Tongsheng | VLCD5, VLCD6, XH18 | New |
 | VESC UART | VESC displays / apps | New, telemetry + current command |
 | EBiCS app | EBiCS BLE module + Flutter app | |
+| IONRISE display (iondisp) | [LCD8H with IonRise firmware](https://github.com/ionrise/iondisp-LCD8H) | Shared settings and telemetry |
 
 **Multi-protocol displays:** set the display to **5S / KM5S** and choose KM5S in the app. Protocols without a public
 specification (APT, KDS ...) are not supported.
@@ -335,6 +443,13 @@ specification (APT, KDS ...) are not supported.
 | Motor stops early when the battery is low | Lower *Cutoff voltage* or the *Soft voltage ramp width* |
 
 ## For developers
+
+- Rebuild the Windows EXE from the repository root with `python -m pip install pyinstaller pillow pyusb libusb-package`
+  followed by `python setup_app/build_windows.py`. Close the running EXE first.
+- Run the offline regression suite with `python -m unittest discover -s setup_app -p "test_*.py"`.
+  The scope and PI model are in [ion_lab.py](setup_app/ion_lab.py). The motor model is in [motor_sim.py](tools/motor_sim.py).
+- The wizard checks `ui8_setup_no_halls`, both scan masks, progress and fault state before the measurement build.
+  State 4 alone never authorizes a sensorless fallback.
 
 - Firmware sources: `Src/`, `Inc/`. `Inc/config.h` is generated by the app.
 - Build by hand: `Start_Compiling.bat` (or let the app do it; it uses the same makefiles in `make/`).
