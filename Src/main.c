@@ -89,9 +89,7 @@
 #include "display_ionrise.h"
 #endif
 
-#ifdef SENSORLESS
-#include "sensorless.h"
-#endif
+#include "sensorless.h"   //also the hybrid of the hall builds
 
 #include <arm_math.h>
 /* USER CODE END Includes */
@@ -222,6 +220,10 @@ __attribute__((used)) q31_t q31_hall_fwd[6];
 __attribute__((used)) q31_t q31_hall_bwd[6];
 q31_t q31_hall_avg[6];
 volatile uint8_t ui8_setup_halls_found_bwd = 0;
+// Separate from generic error state 4. Set only after two uninterrupted
+// Hall sweeps with no edges, both masks empty and all input pins idle.
+__attribute__((used)) volatile uint8_t ui8_setup_no_halls = 0;
+__attribute__((used)) volatile uint16_t ui16_setup_cal_ma = (CAL_I >> 8);
 volatile uint8_t ui8_setup_hall_spread = 0;
 // field weakening (runPIcontrol): negative Id setpoint (internal current units, live data), its ramp state,
 // the ramp step per FOC cycle, the voltage the current controllers ask for (before the limit, low pass x16)
@@ -233,6 +235,10 @@ static int32_t i32_fw_id16 = 0;
 static int32_t i32_fw_step16 = 0;
 static int32_t i32_fw_u_start = 0;
 static int32_t i32_u_demand16 = 0;
+// electrical angle advance per FOC cycle (q31), low pass 1/256 (16 ms), every cycle: for the PWM delay compensation
+// (FOC.c) and the complex vector current controller (runPIcontrol)
+int32_t i32_dtheta = 0;
+static q31_t q31_dtheta_old = 0;
 static int8_t i8_direction_fwd = 1;
 __attribute__((used)) q31_t Hall_32 = 0;
 __attribute__((used)) q31_t Hall_26 = 0;
@@ -268,8 +274,10 @@ uint16_t VirtAddVarTab[NB_OF_VAR] = { 	EEPROM_POS_HALL_ORDER,
 		EEPROM_OBS_L,
 		EEPROM_OBS_R,
 		EEPROM_OBS_FLUX,
-		EEPROM_HALL_60
-}; //all NB_OF_VAR (18) entries, otherwise variables are dropped when the EEPROM page is full
+		EEPROM_HALL_60,
+		EEPROM_CUR_KP,
+		EEPROM_CUR_KI
+}; //all NB_OF_VAR (20) entries, otherwise variables are dropped when the EEPROM page is full
 
 // Setup mailbox: the EBiCS Setup app writes/reads these over the ST-Link (SWD) while the controller runs.
 // No UART or debug display is needed for hall/KV calibration.
@@ -294,6 +302,8 @@ int16_t i16_oc_limit = 1950;                  // phase current trip level in ADC
 static uint8_t ui8_oc_count = 0;
 // overcurrent trip capture for live data: u_q, u_d, phase 1, phase 2, CCR1..3, PWM cycles since switch-on, setup state
 volatile int16_t i16_oc_capture[9];
+// First three trips. ADC, filtered throttle, mapped request and effective PI target.
+volatile int16_t i16_oc_input[3][6];
 static uint16_t ui16_moe_cycles = 0;
 // startup melody (ionrise): the FOC interrupt puts an audio frequency voltage on one phase axis instead of the FOC
 volatile uint8_t ui8_tone_on = 0;
@@ -379,6 +389,12 @@ void get_internal_temp_offset(void);
 void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
 void Set_Hall_Logic(void);
 void Set_Hall_Angle60(void);
+// Signed, one-based index into the calibration table. Zero means no adjacent edge.
+static const int8_t hall_edge[78] = {
+	[45] = 1, [51] = 2, [13] = 3, [32] = 4, [26] = 5, [64] = 6,
+	[54] = -1, [15] = -2, [31] = -3, [23] = -4, [62] = -5, [46] = -6
+};
+static q31_t * const q31_hall_dst[6] = {&Hall_45, &Hall_51, &Hall_13, &Hall_32, &Hall_26, &Hall_64};
 void Set_Hall_Angle120(void);
 
 /* USER CODE BEGIN PFP */
@@ -399,6 +415,187 @@ void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta);
 static void play_melody(void);
 static void display_uart_restart(void);
 extern volatile uint8_t ui8_uart_error;
+uint8_t pid_measure_rl(void);
+extern volatile uint8_t ui8_pid_state;
+void pid_current_tune(int32_t i32_r_mohm, int32_t i32_l_uh, int32_t i32_vbat_mv);
+void current_gains_apply(void);
+static int16_t i16_learned_gain_p = 0, i16_learned_gain_i = 0;   //EEPROM, from the last motor learning
+static volatile uint8_t ui8_gains_tuned = 0;                    //1: current gains from a measurement (not config.h)
+#ifdef HYBRID
+q31_t q31_angle_foc = 0;              //angle for the FOC: hall angle or observer (hybrid_angle)
+#define ANGLE_FOC q31_angle_foc
+#else
+#define ANGLE_FOC q31_rotorposition_absolute
+#endif
+#ifdef HYBRID
+// Hall + observer hybrid (Inc/sensorless.h): the hall angle at low speed, the flux observer above HYB_ON when both agree;
+// the observer goes on alone when the halls drop out while riding, below HYB_LOSS_MIN the PWM goes off then.
+// The observer runs alongside the halls all the time (FOC_calculation). R and L from the motor learning, flux and
+// angle offset learned on the halls while riding (hybrid_slow, the offset in hybrid_angle). Simulation: tools/hybrid_sim.py
+#define HYB_HZ(f)     ((int32_t) ((f) * 4294967296LL / 15779))   //electrical Hz -> angle advance per FOC cycle
+#define HYB_ON        HYB_HZ(50)   //observer from here (~20 % of the top speed of a 250 Hz el motor) ...
+#define HYB_OFF       HYB_HZ(35)   //... back to the halls below
+#define HYB_LOSS_MIN  HYB_HZ(25)   //halls lost: the observer goes on down to here (wrong below with a flux error)
+#define HYB_LEARN     HYB_HZ(40)   //flux and angle offset are learned above this
+#define HYB_AGREE     238609294L   //20 deg: observer and hall angle must agree for 512 cycles to switch over
+#define HYB_DISAGREE  536870912L   //45 deg for 512 cycles while on the observer (halls ok): back to the halls
+volatile uint8_t ui8_hyb_mode = 0;     //0 halls, 1 observer, 2 observer with the halls lost, 3 halls lost and too slow: PWM off
+volatile uint8_t ui8_hyb_losses = 0;   //hall losses since power-up (diagnostics)
+volatile uint8_t ui8_hyb_dbg[16];      //last 4 losses: reason (1 invalid, 2 no edge) + mode << 4, hall state, speed >> 18, cycles since the edge
+static uint8_t ui8_hyb_st = 0;
+volatile uint8_t ui8_hyb_sw = 0, ui8_hyb_disagree = 0;   //switches to the observer, back to the halls for disagreement
+volatile q31_t q31_hyb_off = 0;        //learned observer -> hall angle offset
+volatile uint16_t ui16_hyb_learned = 0;
+static int32_t i32_hyb_dth = 0;        //observer speed, angle advance per cycle (filtered)
+static q31_t q31_hyb_obs_old = 0;
+static uint16_t ui16_hyb_w = 0, ui16_hyb_agree = 0, ui16_hyb_bad = 0, ui16_hyb_invalid = 0;
+static uint32_t ui32_hyb_since_edge = 0, ui32_hyb_ev = 0;
+static uint8_t ui8_hyb_edges = 0, ui8_hyb_div = 0, ui8_hyb_slot = 0;
+
+extern volatile int32_t i32_pid_r_mohm, i32_pid_l_uh;
+
+static q31_t hybrid_angle(q31_t q31_h, uint8_t ui8_moe) {
+	q31_t o = (q31_t)((uint32_t)q31_hyb_obs + (uint32_t)q31_hyb_off);
+	int32_t d = (int32_t) ((uint32_t) o - (uint32_t) q31_h);
+	uint32_t ad = d < 0 ? 0u - (uint32_t)d : (uint32_t)d;
+	uint8_t st = GPIOA->IDR & 7;
+	ui8_hyb_st = st;
+#if (USE_FIX_POSITIONS)
+	if (i16_60deg_Hall_flag == 7) st ^= 2;  // normalize 60 degree Hall codes
+#endif
+	i32_hyb_dth += ((int32_t) ((uint32_t) q31_hyb_obs - (uint32_t) q31_hyb_obs_old) >> 8) - (i32_hyb_dth >> 8);
+	q31_hyb_obs_old = q31_hyb_obs;
+	int32_t s = i32_hyb_dth < 0 ? -i32_hyb_dth : i32_hyb_dth;
+	if (i32_hyb_flux <= 0 || ui16_hyb_learned < 8192 || !ui8_moe) s = 0;   //observer not ready / not running
+	if (ui32_hall_events != ui32_hyb_ev) {
+		ui32_hyb_ev = ui32_hall_events;
+		ui32_hyb_since_edge = 0;
+		if (ui8_hyb_mode >= 2) {
+			// Only consecutive adjacent sectors in one direction count as recovery.
+			static const uint8_t sector[8] = {0, 3, 5, 4, 1, 2, 6, 0};
+			static uint8_t prev, dir;
+			uint8_t next = sector[st], step = next + 6 - prev;
+			if (step >= 6) step -= 6;
+			if (!prev || !next || (step != 1 && step != 5) || step != dir)
+				ui8_hyb_edges = 0;
+			else if (ui8_hyb_edges < 12) ui8_hyb_edges++;
+			prev = next;
+			dir = step;
+		}
+	}
+	else if (ui32_hyb_since_edge < 1000000) ui32_hyb_since_edge++;
+	if (st == 0 || st == 7) {
+		if (ui16_hyb_invalid < 65535) ui16_hyb_invalid++;
+		ui8_hyb_edges = 0;
+	}
+	else {
+		ui16_hyb_invalid = 0;
+	}
+	if (ui8_hyb_mode < 2 && (ui16_hyb_invalid > 32 ||
+			(ui8_hyb_mode == 1 && s > HYB_OFF && (int64_t) ui32_hyb_since_edge * s > (1LL << 31)))) {   //no edge for half a turn
+		volatile uint8_t *g = &ui8_hyb_dbg[(ui8_hyb_slot++ & 3) << 2];
+		g[0] = (ui16_hyb_invalid > 32 ? 1 : 2) | (ui8_hyb_mode << 4);
+		g[1] = ui8_hyb_st;
+		g[2] = (s >> 18) > 255 ? 255 : s >> 18;
+		g[3] = ui32_hyb_since_edge > 255 ? 255 : ui32_hyb_since_edge;
+		scope_trigger(DIAG_EV_SENSORLESS_LOST);
+		// Only continue on an observer already in full control. The Hall angle
+		// is stale by the time the missing-edge test trips.
+		ui8_hyb_mode = ui8_hyb_mode == 1 && ui16_hyb_w == 256 && s > HYB_LOSS_MIN ? 2 : 3;
+		ui8_hyb_edges = 0;
+		if (ui8_hyb_losses < 255) ui8_hyb_losses++;
+	}
+	switch (ui8_hyb_mode) {
+	case 0:
+		ui16_hyb_agree = (s > HYB_ON && !ui16_hyb_invalid && ad < HYB_AGREE) ? ui16_hyb_agree + 1 : 0;
+		if (ui16_hyb_agree >= 512) { ui8_hyb_mode = 1; ui16_hyb_bad = 0; if (ui8_hyb_sw < 255) ui8_hyb_sw++; }
+		break;
+	case 1:
+		ui16_hyb_bad = ad > HYB_DISAGREE ? ui16_hyb_bad + 1 : 0;
+		if (s < HYB_OFF || ui16_hyb_bad > 512) { ui8_hyb_mode = 0; ui16_hyb_agree = 0; if (ui16_hyb_bad > 512 && ui8_hyb_disagree < 255) ui8_hyb_disagree++; }
+		break;
+	case 2:
+		if (s < HYB_LOSS_MIN) { ui8_hyb_mode = 3; ui8_hyb_edges = 0; }
+		else if (ui8_hyb_edges >= 12 && !ui16_hyb_invalid) { ui8_hyb_mode = 1; ui16_hyb_bad = 0; }   //halls back
+		break;
+	default:
+		if (ui8_hyb_edges >= 12 && !MS.i_q_setpoint && !ui32_hyb_since_edge) { ui8_hyb_mode = 0; ui16_hyb_agree = 0; }
+	}
+	if (ui8_hyb_mode == 3) {
+		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);   //no angle: no current
+		ui8_moe = 0;
+	}
+	if (ui8_hyb_mode == 2) ui16_hyb_w = 256;
+	else if (ui8_hyb_mode == 1) { if (ui16_hyb_w < 256) ui16_hyb_w++; }   //16 ms fade halls -> observer
+	else if (ui16_hyb_w) ui16_hyb_w--;
+	if (!ui8_moe) {
+		ui16_hyb_w = 0;
+		if (ui8_hyb_mode == 1) { ui8_hyb_mode = 0; ui16_hyb_agree = 0; }
+		else if (ui8_hyb_mode == 2) ui8_hyb_mode = 3;
+	}
+	//angle offset learned on the halls
+	if (ui8_hyb_mode < 2 && ui8_moe && i32_hyb_flux > 0 && !ui16_hyb_invalid && !ui8_overflow_flag &&
+			(i32_hyb_dth > HYB_LEARN || i32_hyb_dth < -HYB_LEARN) && (i32_dtheta > HYB_LEARN || i32_dtheta < -HYB_LEARN)) {
+		q31_hyb_off = (q31_t)((uint32_t)q31_hyb_off + ((int32_t)(0u - (uint32_t)d) >> 11));
+		if (ui16_hyb_learned < 65535) ui16_hyb_learned++;
+	}
+	//halls lost: the speed for display, speed limit and standstill detection from the observer
+	if (ui8_hyb_mode == 2 && !(++ui8_hyb_div & 63) && s) {
+		uint32_t t = ((0xFFFFFFFFUL / (uint32_t) s) * 21) >> 2;   //tics of 496 kHz per hall event
+		ui16_timertics = t > 65535 ? 65535 : t;
+		uint32_tics_filtered = (uint32_t) ui16_timertics << 3;
+		ui8_SPEED_control_flag = 1;
+		uint16_full_rotation_counter = 0;
+		uint16_half_rotation_counter = 0;
+	}
+	if (!ui16_hyb_w) return q31_h;
+	if (ui16_hyb_w == 256) return o;
+	return (q31_t) ((uint32_t) q31_h + (uint32_t) ((d >> 8) * (int32_t) ui16_hyb_w));
+}
+
+// 16 Hz: R / L when the motor learning did not store them, flux learning, flux into the EEPROM at standstill
+static void hybrid_slow(void) {
+	static int32_t i32_est = 0, i32_saved = -1;
+	static uint8_t n = 0;
+	int32_t dth = i32_dtheta < 0 ? -i32_dtheta : i32_dtheta;
+	if (i32_hyb_r <= 0 || i32_hyb_l <= 0) {
+		//older learning: R and L back from the current controller gains (gain_p = 63405 L / Vbat, gain_i = gain_p R T / 32000 L)
+		if (i16_learned_gain_p > 0 && i16_learned_gain_i > 0 && adcData[0] > 400) {
+			int32_t l_uh = (i16_learned_gain_p * (int32_t) adcData[0] * CAL_V) / 63405;
+			int32_t r_mohm = (i16_learned_gain_i * l_uh * 32000) / (i16_learned_gain_p * _T);
+			i32_hyb_l = (l_uh * 437 + 5000) / 10000;
+			i32_hyb_r = (r_mohm * 512 + 750) / 1500;
+			if (i32_hyb_l < 1) i32_hyb_l = 1;
+			if (i32_hyb_r < 1) i32_hyb_r = 1;
+		}
+		return;
+	}
+	if (!READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+		//standstill / coasting: store a new flux (flash writes stall the CPU, never while the motor is driven)
+		if (n >= 32 && i32_hyb_flux > 0 && i32_hyb_flux != i32_saved) {
+			i32_saved = i32_hyb_flux;
+			HAL_FLASH_Unlock();
+			EE_WriteVariable(EEPROM_OBS_FLUX, (int16_t) i32_hyb_flux);
+			HAL_FLASH_Lock();
+		}
+		return;
+	}
+	if (ui8_hyb_mode >= 2 || dth < HYB_LEARN || ui8_overflow_flag || !MS.hall_angle_detect_flag) return;
+	int32_t uq = MS.u_q, iq = MS.i_q;
+	if (uq < 0) { uq = -uq; iq = -iq; }
+	//back-EMF (phase peak, mV) = u_q * Vbat / 3511 - R i_q, flux = back-EMF / w
+	int32_t e = (uq * (int32_t) adcData[0] * CAL_V) / 3511 - ((i32_hyb_r * 1500 / 512) * iq * (int32_t) (CAL_I >> 8)) / 1000;
+	if (e <= 0) return;
+	int32_t f = (e * 2708) / (dth >> 12);   //e * 256 * 2^32 / (2 pi f_FOC) / dth, 32 bit (dth >= HYB_LEARN)
+	f -= f >> 4;   //6 % low: too much flux makes the observer unstable at low speed, too little only adds a small angle error
+	if (!n) i32_est = f;
+	else i32_est += (f - i32_est) >> 3;
+	if (n < 255) n++;
+	if (i32_saved < 0) i32_saved = i32_hyb_flux;   //the value from the EEPROM
+	if (n >= 16 && (i32_est - i32_hyb_flux > (i32_hyb_flux >> 5) || i32_hyb_flux - i32_est > (i32_hyb_flux >> 5)))
+		hybrid_set_flux(i32_est);
+}
+#endif
 #ifdef SENSORLESS
 static void pid_measure(void);
 extern volatile uint8_t ui8_pid_rotate;
@@ -499,16 +696,13 @@ int main(void)
 
 
 	//init PI structs
-	PI_id.gain_i=I_FACTOR_I_D;
-	PI_id.gain_p=P_FACTOR_I_D;
+	current_gains_apply();   //config.h, or the ones from the motor detect / autodetect (RS.cur_gain_p / _i)
 	PI_id.setpoint = 0;
 	PI_id.limit_output = _U_MAX;
 	PI_id.max_step=5000;
 	PI_id.shift=10;
 	PI_id.limit_i=1800;
 
-	PI_iq.gain_i=I_FACTOR_I_Q;
-	PI_iq.gain_p=P_FACTOR_I_Q;
 	PI_iq.setpoint = 0;
 	PI_iq.limit_output = _U_MAX;
 	PI_iq.max_step=5000;
@@ -727,6 +921,26 @@ int main(void)
 	if(!i16_int_Temp_V25)i16_int_Temp_V25=INT_TEMP_25 ? INT_TEMP_25 : INT_TEMP_V25_TYPICAL; //not calibrated: main.h value, else the datasheet typical (was 0 = about -300 deg C shown)
 	ui32_int_Temp_cumulated = (uint32_t) i16_int_Temp_V25 << 5;   //start the filter at the calibration value, not at the typical
 
+	//current controller gains of the last motor detect / autodetect (pid_current_tune). Unlike the observer values
+	//also with settings from the display: its profile is older than these fields and has 0 there, every push from
+	//the display wiped the learned gains (found on the real bike). Gains set in the settings (> 0) still win.
+	//Outside the USE_FIX_POSITIONS branches: in the #else branch the hall builds never read it.
+	{
+		int16_t p = 0, i = 0;
+		if (!EE_ReadVariable(EEPROM_CUR_KP, &p) && !EE_ReadVariable(EEPROM_CUR_KI, &i) && p > 0 && i > 0) {
+			i16_learned_gain_p = p; i16_learned_gain_i = i;
+		}
+	}
+	current_gains_apply();
+#ifdef HYBRID
+	{
+		int16_t l = 0, r = 0, f = 0;
+		if (!EE_ReadVariable(EEPROM_OBS_L, &l) && !EE_ReadVariable(EEPROM_OBS_R, &r) && l > 0 && r > 0) {
+			i32_hyb_l = l; i32_hyb_r = r;
+		}
+		if (!EE_ReadVariable(EEPROM_OBS_FLUX, &f) && f > 0) hybrid_set_flux(f);
+	}
+#endif
 #if (!USE_FIX_POSITIONS)
 	uint16_t ui16_hall_order_status = EE_ReadVariable(EEPROM_POS_HALL_ORDER, (int16_t*)&i16_hall_order);
 	// set varaiables to value from emulated EEPROM only if valid
@@ -738,7 +952,6 @@ int main(void)
 		int16_t temp;
 		static const uint16_t ui16_hall_ee[6] = {EEPROM_POS_HALL_45, EEPROM_POS_HALL_51, EEPROM_POS_HALL_13,
 				EEPROM_POS_HALL_32, EEPROM_POS_HALL_26, EEPROM_POS_HALL_64};
-		q31_t * const q31_hall_dst[6] = {&Hall_45, &Hall_51, &Hall_13, &Hall_32, &Hall_26, &Hall_64};
 		for (i = 0; i < 6; i++) {
 			EE_ReadVariable(ui16_hall_ee[i], &temp);
 			*q31_hall_dst[i] = temp<<16;
@@ -810,6 +1023,10 @@ int main(void)
 		//With LTO the display and HAL functions are inlined here and would otherwise no longer act as one.
 		__asm volatile ("" ::: "memory");
 		HAL_IWDG_Refresh(&hiwdg);
+		{ //current controller gains follow the settings (a display can replace RS live)
+			static int32_t p_old = -1, i_old = -1;
+			if (RS.cur_gain_p != p_old || RS.cur_gain_i != i_old) { p_old = RS.cur_gain_p; i_old = RS.cur_gain_i; current_gains_apply(); }
+		}
 		if (ui8_uart_error && huart1.RxState == HAL_UART_STATE_READY && huart1.Lock == HAL_UNLOCKED) {
 			ui8_uart_error = 0;
 			display_uart_restart();   //after a UART error: restart the display reception (main loop context)
@@ -879,6 +1096,14 @@ int main(void)
 			autodetect();
 		}
 #ifdef SENSORLESS
+		#ifdef PARAM_ID
+		// In the temporary measuring image, never queue motion for later.
+		if (ui8_setup_cmd == 2 && (SystemState != Stop || MS.i_q_setpoint || ui8_overcurrent ||
+				ui8_phase_fault || ui8_throttle_fault || !HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin))) {
+			ui8_setup_cmd = 0;
+			ui8_pid_state = 5;
+		}
+#endif
 		if(ui8_setup_cmd==2 && SystemState == Stop && !MS.i_q_setpoint && !ui8_overcurrent){
 			ui8_setup_cmd=0;
 			CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
@@ -1109,7 +1334,8 @@ int main(void)
 #ifdef NCTE
 				uint16_mapped_throttle = map(ui16_throttle, RS.throttle_max, ui16_throttle_offset,RS.ph_current_max,0);
 #else
-				uint16_mapped_throttle = map(ui16_throttle, ui16_throttle_offset, RS.throttle_max, 0,RS.ph_current_max);
+				// Same idle margin as the startup throttle check.
+				uint16_mapped_throttle = map(ui16_throttle, ui16_throttle_offset + 20, RS.throttle_max, 0,RS.ph_current_max);
 #endif
 				//check for throttle override
 				if(uint16_mapped_throttle>int32_temp_current_target){
@@ -1123,7 +1349,11 @@ int main(void)
 
 					PI_speed.setpoint = uint16_mapped_throttle*100;
 					PI_speed.recent_value = internal_tics_to_speedx100(uint32_tics_filtered>>3);
-					if( PI_speed.setpoint)SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+					if (PI_speed.setpoint && !ui8_overcurrent
+#ifdef HYBRID
+						&& ui8_hyb_mode != 3
+#endif
+					) SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 					if (internal_tics_to_speedx100(uint32_tics_filtered>>3)<300){//control current slower than 3 km/h
 						PI_speed.limit_i=100;
 						PI_speed.limit_output=100;
@@ -1227,6 +1457,7 @@ int main(void)
 
 			ui8_limit_flags = ui8_lim;
 
+
 			//overcurrent trip recovery: after the request has been released for 1 s (3 trips: off until restart)
 			if (ui8_overcurrent) {
 				static uint32_t ui32_oc_released_since = 0;
@@ -1269,7 +1500,11 @@ int main(void)
 				static uint32_t ui32_no_current_since = 0;
 				//only with a measured KV: switching on again at speed pre-loads the voltage from KV; with the default KV
 				//the simulation showed up to 45 A at switch-on, so without a calibration the PWM stays on (old behaviour)
-				if(MS.i_q_setpoint || brake_flag || ui8_KV_detect_flag || !MS.hall_angle_detect_flag || !ui8_kv_valid || i32_fw_id) ui32_no_current_since = HAL_GetTick(); //not while field weakening: PWM off above the base speed = uncontrolled diode regen
+				if(MS.i_q_setpoint || brake_flag || ui8_KV_detect_flag || !MS.hall_angle_detect_flag || !ui8_kv_valid || i32_fw_id
+#ifdef HYBRID
+						|| ui8_hyb_mode == 2   //halls lost: the observer needs the PWM
+#endif
+						) ui32_no_current_since = HAL_GetTick(); //not while field weakening: PWM off above the base speed = uncontrolled diode regen
 				else if(READ_BIT(TIM1->BDTR, TIM_BDTR_MOE) && (HAL_GetTick() - ui32_no_current_since) > 100){
 					CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 					i32_uq_coast = MS.u_q;                   //back-EMF voltage at this speed, for switching on again
@@ -1283,7 +1518,17 @@ int main(void)
 			}
 #endif
 			//enable PWM if power is wanted
-			if (MS.i_q_setpoint&&!READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)&&!ui8_overcurrent){
+			if (MS.i_q_setpoint && !READ_BIT(TIM1->BDTR, TIM_BDTR_MOE) && !ui8_overcurrent
+#if defined(PARAM_ID) && defined(SENSORLESS)
+					&& 0 // measurement image: normal propulsion disabled
+#endif
+#ifndef SENSORLESS
+					&& ui8_setup_state != 4
+#endif
+#ifdef HYBRID
+					&& ui8_hyb_mode < 2
+#endif
+			){
 				i32_iq_ramped16 = 0;   //current ramp starts from zero
 				PI_id.integral_part = 0; //no stale d voltage (e.g. from field weakening before the PWM went off)
 				PI_id.out = 0;
@@ -1296,6 +1541,17 @@ int main(void)
 				//the PWM is switched on only after the controllers have their start values (below), with the interrupt held
 				//off: it resets the controllers while the PWM is off and would wipe the start values in between
 				__disable_irq();
+				// Injected ADC interrupts can pause with MOE clear. Discard state
+				// from the previous drive interval before enabling the bridge.
+#ifdef HYBRID
+				if (ui8_hyb_mode == 1) ui8_hyb_mode = 0;
+				ui16_hyb_w = ui16_hyb_agree = 0;
+				i32_hyb_dth = 0;
+				i32_dtheta = 0;
+				extern q31_t q31_i_q_fil, q31_i_d_fil;
+				q31_i_q_fil = q31_i_d_fil = 0;
+				ui16_moe_cycles = 0;
+#endif
 				if(SystemState == Stop){
 					speed_PLL(0,0,0);//reset the speed PLL
 					//start the current controllers from 0. While the PWM is off PI_control() doesn't run, so its own reset
@@ -1316,7 +1572,7 @@ int main(void)
 					int32_t i32_u = (i32_uq_coast * (int32_t)(ui32_tics_coast > 65535 ? 65535 : ui32_tics_coast)) / (int32_t)ui32_tics_now; //|u_q| <= 2000: fits 32 bit (64 bit division costs ~1 KB)
 					if (i32_u > _U_MAX) i32_u = _U_MAX;
 					if (i32_u < -_U_MAX) i32_u = -_U_MAX;
-					PI_iq.integral_part = i32_u << PI_iq.shift;
+					PI_iq.integral_part = (int32_t)((uint32_t)i32_u << PI_iq.shift);
 					PI_iq.out = PI_iq.integral_part;
 					MS.u_q = i32_u; MS.u_d = 0;
 				}
@@ -1326,7 +1582,12 @@ int main(void)
 				}
 				ui32_tics_coast = 0;
 				ui8_oc_count = 0;
-				SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+				// Faults may have arrived before interrupts were masked.
+				if (!ui8_overcurrent
+#ifdef HYBRID
+						&& ui8_hyb_mode < 2
+#endif
+				) SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 				__enable_irq();
 				i8_recent_rotor_direction=i8_direction*i8_reverse_flag*sign(MS.i_q_setpoint);
 				if(SystemState == Stop){
@@ -1347,6 +1608,9 @@ int main(void)
 			if(ui32_tim3_counter>500){
 #ifdef SENSORLESS
 				sensorless_slow();
+#endif
+#ifdef HYBRID
+				hybrid_slow();
 #endif
 				if(ui8_watchdog_reset) HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
 				else HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
@@ -2125,11 +2389,19 @@ int main(void)
 				if (i16_a > i16_oc_limit && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
 					if (++ui8_oc_count >= 4) {
 						CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+						if (ui8_oc_trips < 3) {
+							volatile int16_t *p = i16_oc_input[ui8_oc_trips];
+							p[0] = adcData[1]; p[1] = ui16_throttle;
+							p[2] = uint16_mapped_throttle; p[3] = PI_iq.setpoint;
+							p[4] = ui16_moe_cycles; p[5] = ui16_throttle_offset;
+						}
 						i16_oc_capture[0] = MS.u_q; i16_oc_capture[1] = MS.u_d;
 						i16_oc_capture[2] = i16_ph1_current; i16_oc_capture[3] = i16_ph2_current;
 						i16_oc_capture[4] = TIM1->CCR1; i16_oc_capture[5] = TIM1->CCR2; i16_oc_capture[6] = TIM1->CCR3;
 						i16_oc_capture[7] = ui16_moe_cycles; i16_oc_capture[8] = ui8_setup_state;
 						ui8_overcurrent = 1;
+						q31_t_Battery_Current_accumulated = 0; //runPIcontrol stops with the PWM: no stale current/power shown
+						MS.Battery_Current = 0;
 						if (ui8_oc_trips < 255) ui8_oc_trips++;
 						ui8_oc_count = 0;
 						scope_trigger(DIAG_EV_OVERCURRENT);
@@ -2178,6 +2450,11 @@ int main(void)
 #endif
 			//temp2=(((q31_rotorposition_absolute >> 23) * 180) >> 8);
 			__enable_irq(); //EXIT CRITICAL SECTION!!!!!!!!!!!!!!
+#ifdef HYBRID
+			if (MS.hall_angle_detect_flag && !MS.KV_detect_flag && !(ui8_pid_state >= 1 && ui8_pid_state <= 3))
+				q31_angle_foc = hybrid_angle(q31_rotorposition_absolute, READ_BIT(TIM1->BDTR, TIM_BDTR_MOE) != 0);
+			else q31_angle_foc = q31_rotorposition_absolute;
+#endif
 
 #ifndef DISABLE_DYNAMIC_ADC
 
@@ -2185,7 +2462,7 @@ int main(void)
 #ifdef SENSORLESS
 			dyn_adc_state(q31_teta_obs); //was the hall angle (constant without halls): wrong phases sampled at high duty
 #else
-			dyn_adc_state(q31_rotorposition_absolute);
+			dyn_adc_state(ANGLE_FOC);
 #endif
 			//set the according injected channels to read current at Low-Side active time
 
@@ -2201,6 +2478,15 @@ int main(void)
 #ifdef SENSORLESS
 			if (ui8_pid_rotate) q31_teta_obs += i32_pid_step;   //parameter identification: open loop field
 #endif
+			{	//angle advance for the decoupling: the input is scaled down (>> 8), 256 x the advance does not fit int32
+#ifdef SENSORLESS
+				q31_t q31_a = q31_teta_obs;
+#else
+				q31_t q31_a = ANGLE_FOC;
+#endif
+				i32_dtheta += ((int32_t) ((uint32_t) q31_a - (uint32_t) q31_dtheta_old) >> 8) - (i32_dtheta >> 8);
+				q31_dtheta_old = q31_a;
+			}
 			if (ui8_tone_on) {
 				//startup melody: voltage u = amp * sin(tone) along the phase axis (ca, sa), no FOC
 				q31_t q31_s, q31_c;
@@ -2219,13 +2505,17 @@ int main(void)
 #ifdef SENSORLESS
 				FOC_calculation(i16_ph1_current, i16_ph2_current, q31_teta_obs, (((int16_t)i8_direction*i8_reverse_flag)*MS.i_q_setpoint), &MS);
 #else
-				FOC_calculation(i16_ph1_current, i16_ph2_current, q31_rotorposition_absolute, (((int16_t)i8_direction*i8_reverse_flag)*MS.i_q_setpoint), &MS);
+				FOC_calculation(i16_ph1_current, i16_ph2_current, ANGLE_FOC, (((int16_t)i8_direction*i8_reverse_flag)*MS.i_q_setpoint), &MS);
 #endif
 			}
 #ifdef SENSORLESS
 			scope_sample((int16_t) MS.i_q, (int16_t) MS.i_d, (int16_t) MS.u_q, (int16_t) (q31_teta_obs >> 16));
 #else
-			scope_sample((int16_t) MS.i_q, (int16_t) MS.i_d, (int16_t) MS.u_q, (int16_t) (q31_rotorposition_absolute >> 16));
+#ifdef HYBRID
+			scope_sample((int16_t) MS.i_q, (int16_t) MS.i_d, (int16_t) ((ui8_hyb_mode << 12) | (ui8_hyb_st << 8) | (ui16_hyb_w >> 1)), (int16_t) (ANGLE_FOC >> 16));
+#else
+			scope_sample((int16_t) MS.i_q, (int16_t) MS.i_d, (int16_t) MS.u_q, (int16_t) (ANGLE_FOC >> 16));
+#endif
 #endif
 			if (READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) { if (ui16_moe_cycles < 65535) ui16_moe_cycles++; }
 			else {
@@ -2262,6 +2552,7 @@ int main(void)
 		//	HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
 
 		temp5=TIM3->CNT;
+
 
 		//TIM2 is 16 bit at 496 kHz and wraps after 132 ms: after a long pause CCR1 holds a nonsense (wrapped) interval
 		if(ui16_ticks_since_hall > 1000) ui16_timertics = 65535;
@@ -2725,8 +3016,13 @@ int main(void)
 	static void autodetect_sweep(int8_t i8_dir, q31_t *dst, uint8_t ui8_progress_start) {
 		uint8_t ui8_idx;
 		for (i = 0; i < 1080; i++) {
+			if (ui8_overcurrent || !HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)) {
+				CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+				ui8_setup_halls_found = 0;
+				return;
+			}
 			HAL_IWDG_Refresh(&hiwdg);
-			q31_rotorposition_absolute += i8_dir * 11930465; //drive motor in open loop with steps of 1 deg
+			q31_rotorposition_absolute = (q31_t)((uint32_t)q31_rotorposition_absolute + (uint32_t)(i8_dir * 11930465)); //drive motor in open loop with steps of 1 deg
 			ui8_setup_progress = ui8_progress_start + (uint8_t)((i*50UL)/1080);
 			HAL_Delay(5);
 #if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
@@ -2735,16 +3031,8 @@ int main(void)
 
 			if (ui8_hall_state_old != ui8_hall_state) {
 
-				switch (ui8_hall_case) //12 cases for each transition from one stage to the next. 6x forward, 6x reverse
-				{
-				case 45: case 54: ui8_idx = 0; break;
-				case 51: case 15: ui8_idx = 1; break;
-				case 13: case 31: ui8_idx = 2; break;
-				case 32: case 23: ui8_idx = 3; break;
-				case 26: case 62: ui8_idx = 4; break;
-				case 64: case 46: ui8_idx = 5; break;
-				default: ui8_idx = 6; break;
-				}
+				int8_t edge = hall_edge[ui8_hall_case];
+				ui8_idx = (uint8_t)((edge < 0 ? -edge : edge) - 1);
 				if (ui8_idx < 6) {
 					dst[ui8_idx] = q31_rotorposition_absolute;
 					if (i8_dir > 0) ui8_setup_halls_found |= (1 << ui8_idx);
@@ -2760,17 +3048,43 @@ int main(void)
 		ui8_setup_state = 4; //no hall sensors to calibrate (saves ~600 bytes, the sensorless builds are close to full)
 		return;
 #endif
-		SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		// pid_measure_rl enables PWM only after setting the current request.
+		int16_t old_order = i16_hall_order;
+		ui8_setup_no_halls = 0;
+		uint32_t hall_start = ui32_hall_events;
+		uint32_t pins_start = GPIOA->IDR & 7;
 		ui8_setup_state = 1;
 		ui8_setup_progress = 0;
 		ui8_setup_halls_found = 0;
 		ui8_setup_halls_found_bwd = 0;
 		ui8_setup_hall_spread = 0;
 		MS.hall_angle_detect_flag = 0; //set uq to contstant value in FOC.c for open loop control
-		q31_rotorposition_absolute = 1 << 31;
-		i16_hall_order = 1;//reset hall order
-		MS.i_d_setpoint= 300; //set MS.id to appr. 2000mA
-		MS.i_q_setpoint= 0;
+		q31_rotorposition_absolute = INT32_MIN;
+		// A brake or overcurrent abort must not fall through to the powered Hall sweep.
+		if (pid_measure_rl()) {
+			ui8_pid_state = 5;
+			goto detect_end;
+		}
+		i16_hall_order = 1;
+#ifdef HYBRID
+		{
+			//new motor values for the observer of the hybrid; the flux is learned again while riding
+			i32_hyb_r = (i32_pid_r_mohm * 512 + 750) / 1500;
+			i32_hyb_l = (i32_pid_l_uh * 437 + 5000) / 10000;
+			if (i32_hyb_r < 1) i32_hyb_r = 1;
+			if (i32_hyb_l < 1) i32_hyb_l = 1;
+			hybrid_set_flux(0);
+			HAL_FLASH_Unlock();
+			EE_WriteVariable(EEPROM_OBS_L, (int16_t) i32_hyb_l);
+			EE_WriteVariable(EEPROM_OBS_R, (int16_t) i32_hyb_r);
+			EE_WriteVariable(EEPROM_OBS_FLUX, 0);
+			HAL_FLASH_Lock();
+		}
+#endif
+		ui8_pid_state = 0;
+		MS.i_d_setpoint = 300; // 11.4 A at 38 mA/count
+		MS.i_q_setpoint = 0;
+		SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 		//	uint8_t zerocrossing = 0;
 		//	q31_t diffangle = 0;
 		HAL_Delay(5);
@@ -2783,12 +3097,19 @@ int main(void)
 		{
 			int8_t i8_first = -i8_direction;
 			autodetect_sweep(i8_first, i8_first > 0 ? q31_hall_fwd : q31_hall_bwd, 0);
+			if (!READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) goto detect_end;
 			if (i8_first > 0) i8_direction_fwd = i8_recent_rotor_direction;
 			autodetect_sweep(-i8_first, i8_first > 0 ? q31_hall_bwd : q31_hall_fwd, 50);
 			if (i8_first < 0) i8_direction_fwd = i8_recent_rotor_direction;
+			if (READ_BIT(TIM1->BDTR, TIM_BDTR_MOE) && !ui8_overcurrent && !ui8_phase_fault
+					&& !ui8_setup_halls_found && !ui8_setup_halls_found_bwd
+					&& ui32_hall_events == hall_start && (pins_start == 7 || pins_start == 0)
+					&& (GPIOA->IDR & 7) == pins_start && HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin))
+				ui8_setup_no_halls = 1;
 		}
 
-		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE); //Disable PWM if motor is not turning
+detect_end:
+		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 		TIM1->CCR1 = 1023; //set initial PWM values
 		TIM1->CCR2 = 1023;
 		TIM1->CCR3 = 1023;
@@ -2800,7 +3121,8 @@ int main(void)
 		MS.i_d_setpoint= 0;
 		uint32_tics_filtered=1000000;
 
-		if(ui8_setup_halls_found != 0x3F || ui8_setup_halls_found_bwd != 0x3F){ //not all 6 hall positions seen in both directions: wiring/hall problem, don't save garbage
+		if(ui8_overcurrent || ui8_setup_halls_found != 0x3F || ui8_setup_halls_found_bwd != 0x3F){
+			i16_hall_order = old_order; //not all 6 hall positions seen in both directions: wiring/hall problem, don't save garbage
 			ui8_setup_state = 4;
 			return;
 		}
@@ -2929,7 +3251,6 @@ int main(void)
 		}
 	}
 
-#ifdef SENSORLESS
 	// ---- motor parameter identification: a temporary firmware of the setup apps (sensorless motors) ----
 	// The app flashes this build, writes ui8_setup_cmd = 2, reads the results, saves them in the settings and
 	// installs the normal firmware again. Wheel lifted, the motor turns for a few seconds in step 3.
@@ -3003,27 +3324,82 @@ int main(void)
 		return 0;
 	}
 
-	static void pid_measure(void) {
+	// current controller gains from R and L (modulus optimum, tools/current_tune_sim.py): the integral cancels the
+	// winding time constant L/R, gain_p = L / (2 * Tsum) with Tsum = 17 FOC cycles (the 1/16 low pass of i_q/i_d in
+	// FOC.c and one PWM period). Firmware units: voltage = Vbat / 3511 (phase peak), current = CAL_I mA, PI shift 10:
+	//   gain_p = 1024 * CAL_I/1000 * 3511/Vbat * L / (2 * 17 / f_FOC),  f_FOC = 32 MHz / _T
+	//   gain_i = gain_p * R / L / f_FOC
+	// The fixed config.h gains (500 / 20) are this rule for one motor (150 mOhm, 250 uH): others overshot or were slow.
+	// Stored in the settings (cur_gain_p / cur_gain_i) and the EEPROM, in use at once.
+	void current_gains_apply(void) {
+		int32_t p = RS.cur_gain_p, i = RS.cur_gain_i;
+		if (p < 1 || i < 1) { p = i16_learned_gain_p; i = i16_learned_gain_i; }   //0 in the settings: the learned ones
+		ui8_gains_tuned = p > 0 && i > 0;
+		if (!ui8_gains_tuned) { p = P_FACTOR_I_Q; i = I_FACTOR_I_Q; }
+		__disable_irq();
+		PI_iq.gain_p = p; PI_iq.gain_i = i;
+		PI_id.gain_p = p; PI_id.gain_i = i;
+		__enable_irq();
+	}
+
+	// Positive inputs validated by pid_measure_rl. Only the low 15 bits
+	// are needed before clipping. Long division saturates at 32767,
+	// above both gain limits, without linking the 64-bit division library.
+	static uint32_t gain_ratio(uint64_t n, uint64_t den) {
+		uint32_t q = 0;
+		den <<= 14;
+		for (unsigned bit = 16384; bit; bit >>= 1, den >>= 1) {
+			if (n >= den) { n -= den; q |= bit; }
+		}
+		return q;
+	}
+
+	void pid_current_tune(int32_t i32_r_mohm, int32_t i32_l_uh, int32_t i32_vbat_mv) {
+		// Gains persist across charging. Size them for the highest bus
+		// voltage, where the plant gain is largest. Keep actual voltage
+		// for the resistance, inductance and flux measurements.
+		if (RS.battery_voltage_max > i32_vbat_mv) i32_vbat_mv = RS.battery_voltage_max;
+		uint32_t p = gain_ratio(1024ULL * (CAL_I >> 8) * 3511 * 32 * i32_l_uh, (uint64_t)i32_vbat_mv * 34 * _T);
+		if (p < 20) p = 20;
+		if (p > 20000) p = 20000;
+		uint32_t i = gain_ratio((uint64_t)p * i32_r_mohm * _T, (uint64_t)i32_l_uh * 32000);
+		if (i < 1) i = 1;
+		if (i > 2000) i = 2000;
+		RS.cur_gain_p = i16_learned_gain_p = (int16_t)p;
+		RS.cur_gain_i = i16_learned_gain_i = (int16_t)i;
+		settings_seal();                             //the display imports this block after the detect
+		current_gains_apply();
+		HAL_FLASH_Unlock();
+		EE_WriteVariable(EEPROM_CUR_KP, (int16_t) RS.cur_gain_p);
+		EE_WriteVariable(EEPROM_CUR_KI, (int16_t) RS.cur_gain_i);
+		HAL_FLASH_Lock();
+	}
+
+	// steps 1 and 2 (resistance, inductance) at a fixed angle: the sensorless motor detect and the hall autodetect.
+	// 0 = ok (i32_pid_r_mohm, i32_pid_l_uh), 1 = aborted / implausible. The PWM is off afterwards.
+	uint8_t pid_measure_rl(void) {
 		int32_t i32_vbat = adcData[0] * CAL_V;          // mV
 		int32_t i32_cal = CAL_I >> 8;                    // mA per current unit
 		int32_t i32_div = (3511 * i32_cal) / 100;        // x*10 / i32_div: (units x mV / units) -> mOhm
 		int32_t i1 = RS.ph_current_max >> 2, i2 = RS.ph_current_max >> 1;
 		int32_t u1, a1, u2, a2, d;
 		uint32_t z, x;
-		uint16_t k;
 		if (i1 < 40) i1 = 40;                            // at least ~1.5 / 3 A
 		if (i2 < 80) i2 = 80;
 		ui8_pid_state = 1; ui8_pid_progress = 0;
+		if (i32_vbat < 10000 || pid_wait(1)) goto fail;
 
 		// 1. resistance
+#ifdef SENSORLESS
 		q31_teta_obs = 0;
+#endif
 		MS.i_q_setpoint = 0;
 		MS.i_d_setpoint = i1;
 		SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 		if (pid_wait(600) || pid_mean_d(200, &u1, &a1)) goto fail;
 		MS.i_d_setpoint = i2;
 		if (pid_wait(300) || pid_mean_d(200, &u2, &a2)) goto fail;
-		d = a2 - a1; if (d < 0) d = -d;
+		d = a2 - a1;
 		if (d < 10) goto fail;                           // the current did not follow: motor not connected?
 		u2 -= u1; if (u2 < 0) u2 = -u2;
 		i32_pid_r_mohm = ((u2 * i32_vbat / d) * 10) / i32_div;
@@ -3033,22 +3409,44 @@ int main(void)
 		// 2. inductance
 		ui8_pid_state = 2;
 		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
-		pid_wait(50);
+		if (pid_wait(50)) goto fail;
 		i16_tone_ca = 1024; i16_tone_sa = 0;
 		ui32_tone_step = 1000UL * 272196UL;               // 1 kHz
 		i16_tone_amp = 0;
 		ui8_tone_on = 1;
 		SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 		if (pid_tone(i1, &u1, &a1) || pid_tone(i2, &u2, &a2)) goto fail;
-		ui8_tone_on = 0;
 		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		ui8_tone_on = 0;
 		d = a2 - a1;
-		if (d < 10 || u2 <= u1) goto fail;
+		// Reject clipped excitation or a tone that never reached either
+		// requested current. A bad slope must not replace stored gains.
+		if (d < 10 || u2 <= u1 || u2 >= 1800 ||
+				a1 < i1 * 3 / 4 || a1 > i1 * 5 / 4 ||
+				a2 < i2 * 3 / 4 || a2 > i2 * 5 / 4) goto fail;
 		z = (uint32_t) ((((u2 - u1) * i32_vbat / d) * 10) / i32_div);        // |Z| in mOhm
-		x = (z > (uint32_t) i32_pid_r_mohm) ? pid_isqrt(z * z - (uint32_t) (i32_pid_r_mohm * i32_pid_r_mohm)) : 0;
+		if (z > 65535 || z <= (uint32_t)i32_pid_r_mohm) goto fail;
+		x = pid_isqrt(z * z - (uint32_t)i32_pid_r_mohm * (uint32_t)i32_pid_r_mohm);
 		i32_pid_l_uh = (int32_t) ((x * 1000UL) / 6283UL);                    // X / (2 pi 1 kHz)
 		ui8_pid_progress = 50;
-		pid_wait(100);
+		if (i32_pid_r_mohm < 1 || i32_pid_l_uh < 1) return 1;
+		pid_current_tune(i32_pid_r_mohm, i32_pid_l_uh, i32_vbat);
+		return 0;
+	fail:
+		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		ui8_tone_on = 0;
+		MS.i_d_setpoint = 0;
+		return 1;
+	}
+
+#ifdef SENSORLESS
+	static void pid_measure(void) {
+		int32_t i32_vbat = adcData[0] * CAL_V;          // mV
+		int32_t u1, i2 = RS.ph_current_max >> 1;
+		uint16_t k;
+		if (i2 < 80) i2 = 80;
+		if (pid_measure_rl()) goto fail;
+		if (pid_wait(100)) goto fail;
 
 		// 3. flux linkage
 		ui8_pid_state = 3;
@@ -3259,16 +3657,7 @@ int main(void)
 			// Iq limit on the phase current circle: Iq^2 + Id^2 <= ph_current_max^2 (integer square root)
 			int32_t i32_r2 = RS.ph_current_max * RS.ph_current_max - i32_fw_id * i32_fw_id;
 			int32_t i32_iq_max = 0;
-			if (i32_r2 > 0) {
-				uint32_t ui32_bit = 1UL << 30, ui32_x = (uint32_t)i32_r2, ui32_root = 0;
-				while (ui32_bit > ui32_x) ui32_bit >>= 2;
-				while (ui32_bit) {
-					if (ui32_x >= ui32_root + ui32_bit) { ui32_x -= ui32_root + ui32_bit; ui32_root = (ui32_root >> 1) + ui32_bit; }
-					else ui32_root >>= 1;
-					ui32_bit >>= 2;
-				}
-				i32_iq_max = (int32_t)ui32_root;
-			}
+			if (i32_r2 > 0) i32_iq_max = (int32_t)isqrt32((uint32_t)i32_r2);
 			if (i32_iq_setpoint > i32_iq_max) i32_iq_setpoint = i32_iq_max;
 			if (i32_iq_setpoint < -i32_iq_max) i32_iq_setpoint = -i32_iq_max;
 		}
@@ -3283,6 +3672,23 @@ int main(void)
 		PI_id.recent_value = MS.i_d;
 		PI_id.setpoint = MS.i_d_setpoint + i32_fw_id;
 		q31_u_d_temp = -PI_control(&PI_id); //control direct current to zero (or the field weakening current)
+
+		// complex vector current controller: the rotating frame couples the axes (u_d sees -w*L*i_q, u_q +w*L*i_d). With
+		// plain PI controllers a throttle step at speed pushed i_d off and came back into q as overshoot, on a low
+		// inductance mid drive up to 137 % and ringing into regen. The integrators get j*w*Kp*error on top: the
+		// controller zero then sits on the motor's pole R/L + j*w at every speed (Briz, Degner, Lorenz 2000). Driven by
+		// the error, not the measured currents (a feed forward of the 1 ms filtered currents made a mid drive worse) and 0
+		// in steady state. Per cycle: dtheta(rad) * gain_p * error = dtheta * gain_p * error * pi / 2^31, pi * 1024 = 3217.
+		// Only with measured gains (Ki/Kp = R/L of this motor), not while learning (tools/current_tune_sim.py --all).
+		if (ui8_gains_tuned && MS.hall_angle_detect_flag && !(ui8_pid_state >= 1 && ui8_pid_state <= 3)) {
+			int64_t i64_k = (((int64_t) i32_dtheta * PI_iq.gain_p) >> 20) * 3217;
+			int32_t i32_lim = (int32_t) PI_iq.limit_i << PI_iq.shift;
+			int32_t i32_x = PI_iq.integral_part + (int32_t) ((i64_k * (PI_id.setpoint - PI_id.recent_value)) >> 21);
+			PI_iq.integral_part = i32_x > i32_lim ? i32_lim : (i32_x < -i32_lim ? -i32_lim : i32_x);
+			i32_x = PI_id.integral_part - (int32_t) ((i64_k * (PI_iq.setpoint - PI_iq.recent_value)) >> 21);
+			i32_lim = (int32_t) PI_id.limit_i << PI_id.shift;
+			PI_id.integral_part = i32_x > i32_lim ? i32_lim : (i32_x < -i32_lim ? -i32_lim : i32_x);
+		}
 
 
 		//limit voltage in rotating frame, refer chapter 4.10.1 of UM1052
@@ -3335,81 +3741,14 @@ void Set_Hall_Logic(void){
 	}
 
 void Set_Hall_Angle120(void){
-
-	switch (ui8_hall_case) //12 cases for each transition from one stage to the next. 6x forward, 6x reverse
-		{
-		//6 cases for forward direction
-		//6 cases for forward direction
-		case 64:
-			q31_rotorposition_hall = Hall_64;
-
-			i8_recent_rotor_direction = -i16_hall_order;
-			uint16_full_rotation_counter = 0;
-			break;
-		case 45:
-			q31_rotorposition_hall = Hall_45;
-
-			i8_recent_rotor_direction = -i16_hall_order;
-			break;
-		case 51:
-			q31_rotorposition_hall = Hall_51;
-
-			i8_recent_rotor_direction = -i16_hall_order;
-			break;
-		case 13:
-			q31_rotorposition_hall = Hall_13;
-
-			i8_recent_rotor_direction = -i16_hall_order;
-			uint16_half_rotation_counter = 0;
-			break;
-		case 32:
-			q31_rotorposition_hall = Hall_32;
-
-			i8_recent_rotor_direction = -i16_hall_order;
-			break;
-		case 26:
-			q31_rotorposition_hall = Hall_26;
-
-			i8_recent_rotor_direction = -i16_hall_order;
-			break;
-
-			//6 cases for reverse direction
-		case 46:
-			q31_rotorposition_hall = Hall_64;
-
-			i8_recent_rotor_direction = i16_hall_order;
-			break;
-		case 62:
-			q31_rotorposition_hall = Hall_26;
-
-			i8_recent_rotor_direction = i16_hall_order;
-			break;
-		case 23:
-			q31_rotorposition_hall = Hall_32;
-
-			i8_recent_rotor_direction = i16_hall_order;
-			uint16_half_rotation_counter = 0;
-			break;
-		case 31:
-			q31_rotorposition_hall = Hall_13;
-
-			i8_recent_rotor_direction = i16_hall_order;
-			break;
-		case 15:
-			q31_rotorposition_hall = Hall_51;
-
-			i8_recent_rotor_direction = i16_hall_order;
-			break;
-		case 54:
-			q31_rotorposition_hall = Hall_45;
-
-			i8_recent_rotor_direction = i16_hall_order;
-			uint16_full_rotation_counter = 0;
-			break;
-
-		} // end case
-
-	}
+	int8_t e = hall_edge[ui8_hall_case];
+	if (!e) return;
+	i8_recent_rotor_direction = e > 0 ? -i16_hall_order : i16_hall_order;
+	if (e < 0) e = -e;
+	q31_rotorposition_hall = *q31_hall_dst[e - 1];
+	if (ui8_hall_state == 4) uint16_full_rotation_counter = 0;
+	if (ui8_hall_state == 3) uint16_half_rotation_counter = 0;
+}
 
 void Set_Hall_Angle60(void){
 

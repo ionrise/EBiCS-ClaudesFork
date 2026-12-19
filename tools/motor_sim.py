@@ -31,6 +31,12 @@ SIXSTEPTHRESHOLD = 3500
 DEG_30 = 357913941
 
 FINDINGS = Counter()
+CVCR = (1, -1)           # complex vector current controller (Src/main.c runPIcontrol): signs of the cross terms
+                         # into the q / d integrator, 0 = off. Only with tuned gains (fw.tuned)
+PWM_DELAY = True         # compare preload (HAL_TIM_PWM_ConfigChannel sets OCxPE): True = new duty from the next period
+                         # on (1.5 cycles from the sample to the mean), 1.0 = from the next half period (1.0 cycle)
+DELAY_COMP = 5           # inverse Park at theta + DELAY_COMP/4 * angle advance (Src/FOC.c: 1.25), 0 = off
+PI_ANTIWINDUP = True     # integral follows the limited output (Src/FOC.c PI_control)
 FIXED_FIRMWARE = True     # False = behaviour before the fixes (for comparison)
 DIRECTION_SAFE = True     # sensorless start with the direction safety (False = fixed start time, no reverse guard)
 
@@ -148,6 +154,9 @@ def PI_control(pi, moe=True):
         pi.out = tot
     lo = pi.lo << pi.shift
     pi.out = max(-lo, min(lo, pi.out))
+    if PI_ANTIWINDUP and moe and pi.out != tot:
+        # back calculation: the integral follows the output actually applied (step limit / output limit)
+        pi.integral = max(-lim, min(lim, w32(pi.out - p, "PI anti windup")))
     if not moe:
         pi.out = 0
     return asr(pi.out, pi.shift)
@@ -238,6 +247,16 @@ class Firmware:
         self.pi_id.recent = self.i_d
         self.pi_id.setpoint = self.i_d_setpoint + self.fw_id
         ud = -PI_control(self.pi_id)
+        if CVCR and getattr(self, "tuned", False):
+            # zero of the controller on the rotating frame pole R/L + j*w: integrators get j*w*Kp*error, per cycle
+            # dtheta(rad) * gain_p * error = dth * gain_p * error * pi / 2^31 (pi * 1024 = 3217 -> >> 41)
+            e_q = self.pi_iq.setpoint - self.pi_iq.recent
+            e_d = self.pi_id.setpoint - self.pi_id.recent
+            k = asr(self.dth * self.pi_iq.gp, 20) * 3217
+            lim = self.pi_iq.li << self.pi_iq.shift
+            sq, sd = CVCR if isinstance(CVCR, tuple) else (CVCR, CVCR)
+            self.pi_iq.integral = max(-lim, min(lim, self.pi_iq.integral + sq * asr(k * e_d, 21)))
+            self.pi_id.integral = max(-lim, min(lim, self.pi_id.integral + sd * asr(k * e_q, 21)))
         s = w32(w32(ud * ud, "u_d^2") + w32(uq * uq, "u_q^2"), "u_d^2+u_q^2")
         self.u_abs = math.isqrt(s & 0xFFFFFFFF) + 1     # isqrt32 in Src/main.c (was arm_sqrt_q31(s << 1) >> 16)
         self.u_demand16 += self.u_abs - (self.u_demand16 >> 4)
@@ -275,6 +294,13 @@ class Firmware:
 
     # --- FOC_calculation() of FOC.c
     def foc(self, ia, ib, theta):
+        # electrical angle advance per FOC cycle, low pass 1/256 (16 ms): speed for the decoupling. The input is
+        # scaled down (>> 8), not the sum up: 256 x the advance does not fit int32 at speed
+        acc = getattr(self, "dth_acc", 0)
+        self.dth_acc = w32(acc - asr(acc, 8) + asr(wrap32(theta - getattr(self, "theta_old", theta)), 8),
+                           "angle advance filter")
+        self.theta_old = theta
+        self.dth = self.dth_acc
         alpha, beta = clarke_q31(ia, ib)
         s, c = sin_cos_q31(theta)
         if s == -2 ** 31:
@@ -287,9 +313,18 @@ class Firmware:
         self.runPIcontrol()
         if self.sensorless:
             self.obs.startup(self, self.i_q_setpoint)
-        ua, ub = inv_park_q31(self.u_d, self.u_q, -s, c)
+        if DELAY_COMP:
+            # the voltage acts later than the current was sampled: rotate it ahead by the rotor travel meanwhile
+            adv = self.dth + (self.dth >> 2) if DELAY_COMP == 5 else (self.dth * DELAY_COMP) >> 2
+            s2, c2 = sin_cos_q31(wrap32(theta + adv))
+            if s2 == -2 ** 31:
+                s2 = -2 ** 31 + 1
+            ua, ub = inv_park_q31(self.u_d, self.u_q, -s2, c2)
+        else:
+            ua, ub = inv_park_q31(self.u_d, self.u_q, -s, c)
         if self.sensorless:
-            self.obs.observe(ua, ub, alpha, beta, self.vbat_raw)
+            ua0, ub0 = inv_park_q31(self.u_d, self.u_q, -s, c)   # the voltage at the angle now (Src/FOC.c)
+            self.obs.observe(ua0, ub0, alpha, beta, self.vbat_raw)
         self.svpwm(ua, ub)
 
     def svpwm(self, ua, ub):
@@ -322,23 +357,17 @@ class Firmware:
 
 
 # ----------------------------------------------------------------------------------------------- sensorless.c port
-LUT_ATAN = [round(math.atan(i / 100) / (math.pi / 4) * 16384) for i in range(101)]
-LUT_ATAN[100] = 16383
-
-
 def lut_ratio(num, den):
-    r = (num * 1000) // den
-    idx, frac = r // 10, r % 10
-    if idx >= 100:
-        return LUT_ATAN[100]
-    return LUT_ATAN[idx] + ((LUT_ATAN[idx + 1] - LUT_ATAN[idx]) * frac) // 10
+    """atan(num/den), num <= den < 2^16, 45 deg = 16384: pi/4 x + 0.273 x (1 - x) (sensorless.c, was a table)"""
+    r = (num << 15) // den if den else 0
+    return (r >> 1) + ((((r * (32768 - r)) >> 15) * 5694) >> 15)
 
 
 def atan2_q31(y, x):
     ax, ay = abs(x), abs(y)
     if not ax and not ay:
         return 0
-    while ax >= (1 << 21) or ay >= (1 << 21):
+    while ax >= (1 << 16) or ay >= (1 << 16):
         ax >>= 1; ay >>= 1
     if not ax and not ay:
         return 0
@@ -691,7 +720,7 @@ def ang_err_deg(a_q31, b_rad):
 
 
 def run(motor, fw, seconds, setpoint_fn, vbat=36.0, current_sign=-1, angle_mode="ideal", angle_offset=math.pi,
-        halls=None, log_every=0.01, brake_fn=None, coast=False):
+        halls=None, log_every=0.01, brake_fn=None, coast=False, angle_hook=None):
     """angle_mode: 'ideal' (perfect rotor angle + offset), 'halls', 'sensorless'."""
     n = int(seconds / TS)
     rows = []
@@ -713,6 +742,8 @@ def run(motor, fw, seconds, setpoint_fn, vbat=36.0, current_sign=-1, angle_mode=
             theta = halls.angle(fw.i_q_setpoint)
         else:
             theta = fw.obs.teta
+        if angle_hook:                      # tools/hybrid_sim.py: hall/observer switching of main.c, speed profile
+            theta = angle_hook(theta, motor, fw, t)
         if coast and FIXED_FIRMWARE:
             if fw.i_q_setpoint or fw.brake:
                 zero_since = t
@@ -732,13 +763,18 @@ def run(motor, fw, seconds, setpoint_fn, vbat=36.0, current_sign=-1, angle_mode=
                 rows.append(dict(t=t, iq_true=motor.iq, id_true=0.0, w=motor.w, sp=0, iq_fw=0, id_fw=0, u_abs=0,
                                  ibat_fw=0, ibat_true=-i_dc, bc=0, iph_peak=abs(motor.iq)))
             continue
+        prev_st = list(fw.switchtime)
         fw.foc(ma, mb, theta)
-        legs = leg_voltages(fw.switchtime, vbat)
+        if PWM_DELAY is not True and PWM_DELAY == 1.0:   # new duty from the next half period on: half old, half new
+            applied = [(a + b) / 2 for a, b in zip(prev_st, fw.switchtime)]
+        else:
+            applied = prev_st if PWM_DELAY else fw.switchtime
+        legs = leg_voltages(applied, vbat)
         mean = sum(legs) / 3
         va, vb, vc = (x - mean for x in legs)
         v_alpha = (2 / 3) * (va - 0.5 * vb - 0.5 * vc)
         v_beta = (2 / 3) * (math.sqrt(3) / 2) * (vb - vc)
-        i_dc = sum((st_min / T_PWM) * i for st_min, i in zip([min(s, T_PWM) for s in fw.switchtime], (ia, ib, ic)))
+        i_dc = sum((st_min / T_PWM) * i for st_min, i in zip([min(s, T_PWM) for s in applied], (ia, ib, ic)))
         motor.step(v_alpha, v_beta, TS)
         if t >= next_log:
             next_log += log_every

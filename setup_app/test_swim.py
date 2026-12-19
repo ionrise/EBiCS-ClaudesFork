@@ -207,12 +207,14 @@ class SwimTests(unittest.TestCase):
         import re
         import kunteng_core as kt
         here = os.path.dirname(os.path.abspath(__file__))
-        h = open(os.path.join(here, "..", "kunteng", "display.h")).read()
+        from pathlib import Path
+        folder = Path(here).parent / "kunteng"
+        h = (folder / "display.h").read_text(encoding="utf-8")
         last = int(re.search(r"#define DISPLAY_LAST\s+(\d+)", h).group(1))
         codes = [c for _label, c in kt.CHOICES["display"]]
         self.assertEqual(codes, list(range(last + 1)))
-        c = open(os.path.join(here, "..", "kunteng", "settings.c")).read()
-        self.assertIn("if (ui8_p <= %d) { kt_settings.ui8_display = ui8_p; }" % last, c)
+        c = (folder / "settings.c").read_text(encoding="utf-8")
+        self.assertIn("if (ui8_p <= DISPLAY_LAST) { kt_settings.ui8_display = ui8_p; }", c)
         for code in codes:
             st = kt.default_settings()
             st["display"] = code

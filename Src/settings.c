@@ -133,6 +133,7 @@ void settings_seal(void)
 static uint8_t settings_plausible(const ebics_settings_t *s)
 {
 	if (s->ph_current_max <= 0 || s->ph_current_max > 4000) return 0;
+	if (s->cur_gain_p < 0 || s->cur_gain_p > 32767 || s->cur_gain_i < 0 || s->cur_gain_i > 32767) return 0;
 	if (s->battery_current_max <= 0 || s->battery_current_max > 60000) return 0;
 	if (s->regen_current < 0 || s->regen_current_max < 0) return 0;
 	if (s->battery_voltage_min < 10000 || s->battery_voltage_max > 100000) return 0;

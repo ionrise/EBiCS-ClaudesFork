@@ -133,8 +133,15 @@ void ionc_port_telemetry(uint8_t *r)
 	uint32_t st = 0, er = 0;
 	t->speed = v > 65534 ? 65534 : v;
 	t->voltage = mv / 10;
-	t->batt_current = MS.Battery_Current / 100;
-	t->phase_current = (MS.i_q * (int32_t) (CAL_I >> 8)) / 100;
+	//PWM off (coasting, overcurrent trip): the current controllers don't run and keep their last values, the display
+	//showed the power and current from before the trip until the next throttle
+	if (READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+		t->batt_current = MS.Battery_Current / 100;
+		t->phase_current = (MS.i_q * (int32_t) (CAL_I >> 8)) / 100;
+	} else {
+		t->batt_current = 0;
+		t->phase_current = 0;
+	}
 	t->motor_temp = ui8_motor_temp_sensor_ok ? MS.Temperature : -128;
 	t->ctrl_temp = MS.int_Temperature;
 	v = pas ? 491400UL / (uint32_PAS * RS.pas_imp_per_turn + 1) : 0;  // 8190 ticks/s x 60 / (period x pulses)

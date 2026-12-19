@@ -10,9 +10,9 @@
 #include "stm32f1xx_hal.h"
 #include <arm_math.h>
 
-#ifdef SENSORLESS
+extern int32_t i32_dtheta;   //electrical angle advance per FOC cycle (q31), main.c
+
 #include "sensorless.h"
-#endif
 
 //q31_t	T_halfsample = 0.00003125;
 //q31_t	counterfrequency = 64000000;
@@ -125,10 +125,29 @@ void FOC_calculation(int16_t int16_i_as, int16_t int16_i_bs, q31_t q31_teta, int
 	sensorless_startup(MS_FOC, int16_i_q_target); //open loop start until the observer takes over
 #endif
 
-	//inverse Park transformation
-	arm_inv_park_q31(MS_FOC->u_d, MS_FOC->u_q, &q31_u_alpha, &q31_u_beta, -sinevalue, cosinevalue);
+	//inverse Park transformation. The new duty cycles act from the next PWM (half) period on, 1.0..1.5 FOC cycles after
+	//the current sample: the voltage vector is turned ahead by 1.25 x the rotor travel per cycle (i32_dtheta, main.c).
+	//Without it the voltage lagged by ~20 deg at full speed on a low inductance motor, the d controller had to make up
+	//for it and the step response rang for > 40 ms (tools/current_tune_sim.py --mid)
+	{
+		q31_t q31_s, q31_c;
+		sin_cos_q31((q31_t) ((uint32_t) q31_teta + (uint32_t) (i32_dtheta + (i32_dtheta >> 2))), &q31_s, &q31_c);
+		if(q31_s==-2147483648)q31_s=-2147483647;
+		arm_inv_park_q31(MS_FOC->u_d, MS_FOC->u_q, &q31_u_alpha, &q31_u_beta, -q31_s, q31_c);
+	}
 #ifdef SENSORLESS
-	sensorless_observe(q31_u_alpha, q31_u_beta, q31_i_alpha, q31_i_beta, int16_i_q_target);
+	{	//the observer gets the voltage at the angle now: in steady state that is the vector applied at the sample time
+		q31_t q31_ua, q31_ub;
+		arm_inv_park_q31(MS_FOC->u_d, MS_FOC->u_q, &q31_ua, &q31_ub, -sinevalue, cosinevalue);
+		sensorless_observe(q31_ua, q31_ub, q31_i_alpha, q31_i_beta, int16_i_q_target);
+	}
+#endif
+#ifdef HYBRID
+	{	//observer alongside the halls (main.c hybrid_angle), same input as in the sensorless build
+		q31_t q31_ua, q31_ub;
+		arm_inv_park_q31(MS_FOC->u_d, MS_FOC->u_q, &q31_ua, &q31_ub, -sinevalue, cosinevalue);
+		hybrid_observe(q31_ua, q31_ub, q31_i_alpha, q31_i_beta, i32_dtheta);
+	}
 #endif
 
 
@@ -161,6 +180,14 @@ q31_t PI_control (PI_control_t* PI_c)
   if (PI_c->out>PI_c->limit_output << PI_c->shift) PI_c->out = PI_c->limit_output<< PI_c->shift;
   if (PI_c->out<-(PI_c->limit_output << PI_c->shift)) PI_c->out = -(PI_c->limit_output<< PI_c->shift); // allow no negative voltage.
   if(!READ_BIT(TIM1->BDTR, TIM_BDTR_MOE))PI_c->out = 0 ; //reset output if PWM is disabled
+  // anti windup (back calculation): when the step limit or the output limit cut the output, the integral follows
+  // the output actually applied. It kept adding up the error behind the step limit (~5 voltage units per FOC cycle
+  // for the current controllers: a 20 A step takes 5..10 ms) and overshot by 30..270 % (tools/current_tune_sim.py)
+  else if (PI_c->out != q31_p + PI_c->integral_part) {
+	  PI_c->integral_part = PI_c->out - q31_p;
+	  if (PI_c->integral_part > PI_c->limit_i << PI_c->shift) PI_c->integral_part = PI_c->limit_i << PI_c->shift;
+	  if (PI_c->integral_part < -(PI_c->limit_i << PI_c->shift)) PI_c->integral_part = -(PI_c->limit_i << PI_c->shift);
+  }
 
   return (PI_c->out>>PI_c->shift);
 }

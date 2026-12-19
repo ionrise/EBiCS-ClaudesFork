@@ -16,9 +16,9 @@
 #include <arm_math.h>
 #include "FOC.h"
 
-#ifdef SENSORLESS
-
 #include "sensorless.h"
+
+#if defined(SENSORLESS) || defined(HYBRID)
 
 // voltage scaling for the observer: phase volts = u * Vbat / 3511 (svpwm gain), Vbat = adc * CAL_V mV,
 // observer units mV<<8 per count of u*adc>>11 -> CAL_V * 256 * 2048 / 3511 = CAL_V * 149.3 (25 mV -> 3733).
@@ -59,12 +59,16 @@
 // (the branch used x_dot>>13 = 1/8192 s, 1.93x too long: the angle was 45..95 deg off and got worse with current)
 #define OBS_DT_K         17012LL
 
+extern volatile uint16_t adcData[];
+static q31_t sin_delay = 0, cos_delay = 2147483647;
+static long long x1 = 0, x2 = 0;
+
+#ifdef SENSORLESS
 extern uint16_t uint16_full_rotation_counter;
 extern uint16_t uint16_half_rotation_counter;
 extern uint32_t uint32_tics_filtered;
 extern uint16_t ui16_timertics;
 extern volatile uint8_t ui8_SPEED_control_flag;
-extern volatile uint16_t adcData[];
 extern PI_control_t PI_iq;
 extern PI_control_t PI_id;
 extern q31_t q31_i_q_fil;
@@ -84,8 +88,6 @@ static q31_t q31_obs_angle = 0;             // observer angle, computed every cy
 static q31_t erps_counter = 0;
 static q31_t erps_cumulated = STALL_CYCLES << 4;
 static q31_t angle_old = 0;
-static q31_t sin_delay = 0, cos_delay = 2147483647;
-static long long x1 = 0, x2 = 0;
 static int8_t run_dir = 1;                  // set motor direction (+-1); the reverse guard watches against it
 static q31_t obs_old = 0;                   // observer angle of the last cycle
 static int32_t obs_fwd = 0;                 // observer angle change of the last cycle in run_dir (angle >> 4)
@@ -98,24 +100,14 @@ static uint16_t hold = 0;                   // > 0: no current after a reverse s
 static uint8_t trips = 0;                   // reverse stops since the throttle was last released
 volatile uint8_t ui8_sensorless_reverse = 0; // reverse stops since power-up (diagnostics)
 
-// atan(i/100) for i = 0..100, 45 deg = 16384
-static const uint16_t LUT_atan[101] = {
-	0, 209, 417, 626, 834, 1042, 1250, 1458, 1665, 1872, 2079, 2285,
-	2491, 2697, 2902, 3106, 3310, 3513, 3715, 3917, 4118, 4318, 4517, 4716,
-	4914, 5110, 5306, 5501, 5695, 5888, 6080, 6271, 6461, 6649, 6837, 7023,
-	7209, 7393, 7576, 7757, 7938, 8117, 8295, 8472, 8647, 8821, 8994, 9165,
-	9336, 9504, 9672, 9838, 10003, 10167, 10329, 10490, 10649, 10807, 10964, 11119,
-	11274, 11426, 11578, 11728, 11876, 12024, 12170, 12314, 12458, 12600, 12740, 12880,
-	13018, 13154, 13290, 13424, 13557, 13688, 13819, 13948, 14076, 14202, 14328, 14452,
-	14575, 14696, 14817, 14936, 15054, 15171, 15287, 15402, 15515, 15628, 15739, 15849,
-	15958, 16066, 16173, 16279, 16383 };
+#endif
 
-static int32_t lut_atan_ratio(uint32_t num, uint32_t den)   // atan(num/den), num <= den, 90 deg = 32768
+// atan(num/den) for num <= den < 2^16, 45 deg = 16384: atan(x) = pi/4 x + 0.273 x (1 - x), error < 0.22 deg
+// (was a 101 entry table, 200 bytes more flash)
+static int32_t lut_atan_ratio(uint32_t num, uint32_t den)
 {
-	uint32_t r = (num * 1000U) / den;   // 0..1000, inputs are scaled below 2^21
-	uint32_t idx = r / 10, frac = r % 10;
-	if (idx >= 100) return LUT_atan[100];
-	return LUT_atan[idx] + ((LUT_atan[idx + 1] - LUT_atan[idx]) * frac) / 10;
+	uint32_t r = den ? (num << 15) / den : 0;   // 0..32768
+	return (int32_t) ((r >> 1) + ((((r * (32768U - r)) >> 15) * 5694U) >> 15));
 }
 
 // robust atan2 (the branch version overflowed for large inputs), result: +-2^31 = +-180 deg
@@ -123,8 +115,7 @@ static q31_t atan2_q31(long long y, long long x)
 {
 	long long ax = x < 0 ? -x : x;
 	long long ay = y < 0 ? -y : y;
-	if (!ax && !ay) return 0;
-	while (ax >= (1LL << 21) || ay >= (1LL << 21)) { ax >>= 1; ay >>= 1; }
+	while (ax >= (1LL << 16) || ay >= (1LL << 16)) { ax >>= 1; ay >>= 1; }
 	if (!ax && !ay) return 0;
 
 	int32_t ang;   // 0..65536 = 0..180 deg
@@ -133,8 +124,11 @@ static q31_t atan2_q31(long long y, long long x)
 	if (x < 0) ang = 65536 - ang;
 
 	uint32_t q = (uint32_t)ang << 15;       // 65536<<15 wraps to -180 deg, which is the same angle
-	return (y < 0) ? -(q31_t)q : (q31_t)q;
+	return (q31_t)(y < 0 ? 0u - q : q);
 }
+
+// observer parameters: from the settings (sensorless) or learned (hybrid)
+static int32_t obs_l = 0, obs_r = 0, obs_lam = 0, obs_gamma = 31;
 
 static int truncate_abs(long long *number, long long max)
 {
@@ -147,9 +141,9 @@ static int truncate_abs(long long *number, long long max)
 static void observer_update(long long v_alpha, long long v_beta, long long i_alpha, long long i_beta,
                             long long *e_alpha, long long *e_beta)
 {
-	const long long L = (3LL * RS.obs_inductance) >> 1;
-	const long long R = (3LL * RS.obs_resistance) >> 1;
-	const long long lambda = RS.obs_flux_linkage;
+	const long long L = (3LL * obs_l) >> 1;
+	const long long R = (3LL * obs_r) >> 1;
+	const long long lambda = obs_lam;
 	const long long lambda_2 = lambda * lambda;
 	const long long dT = 13LL;
 
@@ -163,8 +157,8 @@ static void observer_update(long long v_alpha, long long v_beta, long long i_alp
 	long long err = lambda_2 - ((*e_alpha * *e_alpha) + (*e_beta * *e_beta));
 	truncate_abs(&err, lambda_2);
 
-	long long x1_dot = -R_ia + v_alpha + ((*e_alpha * err) >> RS.obs_gamma);
-	long long x2_dot = -R_ib + v_beta  + ((*e_beta * err) >> RS.obs_gamma);
+	long long x1_dot = -R_ia + v_alpha + ((*e_alpha * err) >> obs_gamma);
+	long long x2_dot = -R_ib + v_beta  + ((*e_beta * err) >> obs_gamma);
 	(void)dT;
 	x1 += (x1_dot * OBS_DT_K) >> 28;
 	x2 += (x2_dot * OBS_DT_K) >> 28;
@@ -173,6 +167,51 @@ static void observer_update(long long v_alpha, long long v_beta, long long i_alp
 	*e_beta  = x2 - L_ib;
 }
 
+#ifdef HYBRID
+volatile int32_t i32_hyb_l = 0, i32_hyb_r = 0, i32_hyb_flux = 0;
+volatile q31_t q31_hyb_obs = 0;
+
+void hybrid_set_flux(int32_t flux)
+{
+	// observer gain: lambda^2 >> gamma ~ 107. Simulation of the real motor (tools/hybrid_sim.py, 53 mOhm, 71 uH,
+	// 0.0146 Wb): gamma 9..13 oscillated below ~100 Hz el, 17 (= this rule) is right within +-5 deg from 12 Hz el
+	long long l2 = (long long) flux * flux;
+	int32_t g = 0;
+	while (g < 30 && (l2 >> g) > 107) g++;
+	__disable_irq();
+	obs_gamma = g;
+	i32_hyb_flux = flux;
+	__enable_irq();
+}
+
+// observer alongside the hall angle, every FOC cycle (FOC_calculation). u: the voltage at the angle now, i: Clarke
+void hybrid_observe(q31_t u_alpha, q31_t u_beta, q31_t i_alpha, q31_t i_beta, int32_t dtheta)
+{
+	static q31_t ua_prev = 0, ub_prev = 0;
+	static uint8_t div = 0;
+	q31_t ia_c, ib_c;
+	long long e_a, e_b;
+	if (i32_hyb_flux <= 0 || i32_hyb_l <= 0 || i32_hyb_r <= 0) { x1 = x2 = 0; return; }
+	obs_l = i32_hyb_l; obs_r = i32_hyb_r; obs_lam = i32_hyb_flux;
+	// current filter delay correction, as sensorless_slow(): FILTER_DELAY / cycles per revolution = FILTER_DELAY * dtheta / 2^32
+	if (!(div++ & 63)) {
+		int32_t a = dtheta < 0 ? -dtheta : dtheta;
+		sin_cos_q31((q31_t) (((long long) FILTER_DELAY * a) >> 32), &sin_delay, &cos_delay);
+	}
+	arm_park_q31(i_alpha, i_beta, &ia_c, &ib_c, sin_delay, cos_delay);
+	long long vbat = adcData[0];
+	observer_update(((long long)ua_prev * vbat * OBS_CAL_V) >> 11,
+	                ((long long)(-ub_prev) * vbat * OBS_CAL_V) >> 11,
+	                -(long long)ia_c * (CAL_I),
+	                -(long long)ib_c * (CAL_I),
+	                &e_a, &e_b);
+	ua_prev = u_alpha;
+	ub_prev = u_beta;
+	q31_hyb_obs = atan2_q31(e_a, -e_b);
+}
+#endif
+
+#ifdef SENSORLESS
 void sensorless_reset(void)
 {
 	ui8_sensorless_running = 0;
@@ -315,6 +354,7 @@ void sensorless_observe(q31_t u_alpha, q31_t u_beta, q31_t i_alpha, q31_t i_beta
 {
 	q31_t ia_c, ib_c;
 	long long e_a, e_b;
+	obs_l = RS.obs_inductance; obs_r = RS.obs_resistance; obs_lam = RS.obs_flux_linkage; obs_gamma = RS.obs_gamma;
 
 	// correct the phase shift of the filtered currents (rotate by the delay angle)
 	arm_park_q31(i_alpha, i_beta, &ia_c, &ib_c, sin_delay, cos_delay);
@@ -325,8 +365,8 @@ void sensorless_observe(q31_t u_alpha, q31_t u_beta, q31_t i_alpha, q31_t i_beta
 	long long vbat = adcData[0];
 	observer_update(((long long)ua_prev * vbat * OBS_CAL_V) >> 11,
 	                ((long long)(-ub_prev) * vbat * OBS_CAL_V) >> 11,
-	                (long long)(-ia_c) * (long long)CAL_I,
-	                (long long)(-ib_c) * (long long)CAL_I,
+	                -(long long)ia_c * (CAL_I),
+	                -(long long)ib_c * (CAL_I),
 	                &e_a, &e_b);
 
 	ua_prev = u_alpha;
@@ -386,3 +426,4 @@ void sensorless_slow(void)
 }
 
 #endif // SENSORLESS
+#endif // SENSORLESS || HYBRID

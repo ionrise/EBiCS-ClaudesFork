@@ -191,7 +191,7 @@
 #define PAGE_FULL             ((uint8_t)0x80)
 
 /* Variables' number */
-#define NB_OF_VAR             ((uint8_t)0x12)
+#define NB_OF_VAR             ((uint8_t)0x14)
 
 #define EEPROM_POS_HALL_ORDER	((uint16_t)0x00)
 #define EEPROM_POS_HALL_45	  	((uint16_t)0x01)
@@ -211,6 +211,8 @@
 #define EEPROM_OBS_L		  	((uint16_t)0x0F)   // sensorless motor detect: observer inductance
 #define EEPROM_OBS_R		  	((uint16_t)0x10)   // resistance
 #define EEPROM_OBS_FLUX		  	((uint16_t)0x11)   // flux linkage (observer units, see pid_measure)
+#define EEPROM_CUR_KP		  	((uint16_t)0x12)   // current controller gains (pid_current_tune)
+#define EEPROM_CUR_KI		  	((uint16_t)0x13)
 
 /* Exported types ------------------------------------------------------------*/
 /* Exported macro ------------------------------------------------------------*/

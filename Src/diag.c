@@ -7,6 +7,7 @@
  * This file is part of EBiCS, GPL v3 or later.
  */
 #include "diag.h"
+#include "config.h"
 #include "stm32f1xx_hal.h"
 
 __attribute__((used, section(".noinit"))) diag_log_t diag_log;
@@ -15,7 +16,12 @@ __attribute__((used)) volatile uint16_t ui16_stack_used = 0;
 __attribute__((used)) int16_t i16_scope[SCOPE_N][4];
 __attribute__((used)) volatile uint8_t ui8_scope_cmd = 0;
 __attribute__((used)) volatile uint8_t ui8_scope_state = SCOPE_OFF;
-__attribute__((used)) volatile uint8_t ui8_scope_decim = 1;
+#if !defined(SENSORLESS) && !defined(NO_HYBRID)
+#define SCOPE_DECIM 8   // 256 samples at 15779 / 8 Hz: 130 ms
+#else
+#define SCOPE_DECIM 1
+#endif
+__attribute__((used)) volatile uint8_t ui8_scope_decim = SCOPE_DECIM;
 __attribute__((used)) volatile uint8_t ui8_scope_cause = 0;
 __attribute__((used)) volatile uint16_t ui16_scope_pos = 0;
 

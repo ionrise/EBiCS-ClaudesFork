@@ -9,7 +9,9 @@ from pathlib import Path
 
 import swim
 
-APP_DIR = Path(__file__).resolve().parent
+import sys as _sys
+APP_DIR = (Path(_sys.executable).resolve().parent / "setup_app"
+           if getattr(_sys, "frozen", False) else Path(__file__).resolve().parent)
 REPO = APP_DIR.parent
 FW_DIR = REPO / "kunteng"
 BUILD_DIR = FW_DIR / "build"
@@ -21,6 +23,8 @@ SUBTITLE = "Kunteng (KT) controller setup"
 
 sys.path.insert(0, str(FW_DIR))
 import build as fw_build  # noqa: E402  (kunteng/build.py)
+if getattr(sys, "frozen", False):
+    fw_build.HERE = str(FW_DIR)
 
 # choice fields: key -> [(label, value), ...]
 CHOICES = {
@@ -310,6 +314,9 @@ def pyusb_ok():
 
 def install_pyusb(log=print):
     """pip install the USB modules the SWIM driver needs."""
+    if getattr(sys, "frozen", False):
+        log("USB libraries are bundled. Rebuild the executable if they are missing.")
+        return pyusb_ok()
     import subprocess
     r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "pyusb", "libusb-package"],
                        capture_output=True, text=True)

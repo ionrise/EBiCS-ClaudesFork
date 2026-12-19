@@ -18,7 +18,9 @@ import time
 import zipfile
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+import sys as _sys
+APP_DIR = (Path(_sys.executable).resolve().parent / "setup_app"
+           if getattr(_sys, "frozen", False) else Path(__file__).resolve().parent)
 REPO = APP_DIR.parent
 DEBUG_DIR = REPO / "Debug"
 MAKE_DIR = REPO / "make"
@@ -764,6 +766,8 @@ LIVE_VARS = {
     "ui8_setup_cmd": ("u8", 0),
     "ui8_setup_progress": ("u8", 0),
     "ui8_setup_halls_found": ("u8", 0),
+    "ui8_setup_halls_found_bwd": ("u8", 0),
+    "ui8_setup_no_halls": ("u8", 0),
     "ui8_setup_hall_spread": ("u8", 0),
     "ui8_hall_calibrated": ("u8", 0),
     "ui32_hall_events": ("u32", 0),
@@ -860,8 +864,14 @@ class Live:
             return False
         # restart first: after riding, stale controller state made the hall autodetect trip the overcurrent
         # protection on the real motor; right after a restart it worked every time
-        self.st.reset()
+        if not self.st.reset():
+            return False
         time.sleep(3)
+        check = self.snapshot()
+        if not check or check.get("ui32_setup_magic") != SETUP_MAGIC or any(
+                check.get(k) != 0 for k in ("ui8_setup_state", "ui8_setup_cmd", "ui8_overcurrent",
+                                            "ui8_phase_fault", "ui8_throttle_fault", "brake_flag", "MS.i_q_setpoint")):
+            return False
         if self.st.write8(self.syms["ui8_setup_cmd"][0], 1):
             return True
         # The firmware takes the command and clears it at once, so STM32CubeProgrammer's read-back check reports
@@ -926,7 +936,7 @@ def measure_motor(settings, stlink, live, log):
     and flux linkage, return the results (dict) or an error text. The caller saves them and installs the normal
     firmware again."""
     log("--- building the measuring firmware ---")
-    if not build_firmware(dict(settings, param_id=True), log=log):
+    if not build_firmware(dict(settings, sensorless=True, param_id=True), log=log):
         return "building the measuring firmware failed"
     log("--- installing the measuring firmware ---")
     if not stlink.flash(HEX_FILE, log=lambda l: log(l) if l.strip() and not l.startswith("  ") else None):
@@ -938,12 +948,13 @@ def measure_motor(settings, stlink, live, log):
         return "no symbols of the measuring firmware"
     log("--- measuring (the motor hums, then turns for a few seconds) ---")
     cmd = live.syms["ui8_setup_cmd"][0]
-    for _ in range(3):
-        stlink.write8(cmd, 2)
-        time.sleep(0.8)
-        snap = live.snapshot() or {}
-        if snap.get("ui8_pid_state") or snap.get("ui8_setup_cmd") == 0:
-            break
+    snap = live.snapshot()
+    if not snap or snap.get("ui32_setup_magic") != SETUP_MAGIC or any(
+            snap.get(k) != 0 for k in ("ui8_pid_state", "ui8_setup_cmd", "ui8_phase_fault", "brake_flag",
+                                       "ui8_throttle_fault", "ui8_overcurrent", "ui8_oc_trips", "MS.i_q_setpoint")):
+        return "Measurement interlock active or invalid controller response"
+    # The firmware clears the command immediately. Never retry a motion command on a read timeout.
+    stlink.write8(cmd, 2)
     t0, last = time.time(), None
     while time.time() - t0 < 40:
         time.sleep(0.7)
@@ -957,6 +968,11 @@ def measure_motor(settings, stlink, live, log):
         if st == 4:
             res = {k: snap.get(k) for k in ("i32_pid_r_mohm", "i32_pid_l_uh", "i32_pid_flux_uwb",
                                              "i32_pid_obs_r", "i32_pid_obs_l", "i32_pid_obs_flux")}
+            if (not all(isinstance(value,int) and value > 0 for value in res.values())
+                    or any(res[k] > 32767 for k in ("i32_pid_obs_r","i32_pid_obs_l","i32_pid_obs_flux"))
+                    or any(snap.get(k) != 0 for k in ("ui8_oc_trips","ui8_overcurrent","ui8_phase_fault",
+                                                       "ui8_throttle_fault","brake_flag","MS.i_q_setpoint"))):
+                return "Invalid measurement or controller fault"
             log("  resistance %d mOhm, inductance %d uH, flux linkage %.2f mWb" %
                 (res["i32_pid_r_mohm"], res["i32_pid_l_uh"], res["i32_pid_flux_uwb"] / 1000.0))
             return res

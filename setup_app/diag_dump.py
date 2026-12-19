@@ -49,14 +49,32 @@ def main():
     missing = [n for n in need if n not in syms]
     if missing:
         sys.exit("firmware without diagnostics or wrong ELF (missing: " + ", ".join(missing) + ")")
+    hybrid = "ui8_hyb_dbg" in syms
+    if hybrid:
+        need += [k for k in ("ui8_hyb_losses", "ui8_hyb_dbg", "ui8_hyb_sw", "ui8_hyb_disagree",
+                             "ui8_hyb_mode", "ui8_hyb_slot") if k in syms]
+    pi_fields = ("PI_iq", "PI_id", "ui8_gains_tuned", "i16_learned_gain_p", "i16_learned_gain_i",
+                 "i32_pid_r_mohm", "i32_pid_l_uh", "i16_oc_limit", "ui8_oc_trips", "i16_oc_capture",
+                 "i32_ramp_step16")
+    need += [k for k in pi_fields if k in syms]
+    if "i16_oc_input" in syms and syms["i16_oc_input"][1] == 36:
+        need.append("i16_oc_input")
+    if "RS" in syms and syms["RS"][1] == 256:
+        need.append("RS")
     st = core.StLink()
 
-    if a.decim:
-        st.write8(syms["ui8_scope_decim"][0], max(1, min(255, a.decim)))
+    def write(name, value):
+        if not st.write8(syms[name][0], value):
+            sys.exit(f"cannot write {name}: {st.last_error}")
+
+    if a.decim is not None:
+        if not 1 <= a.decim <= 255:
+            ap.error("--decim must be 1..255")
+        write("ui8_scope_decim", a.decim)
     if a.arm or a.decim:
-        st.write8(syms["ui8_scope_cmd"][0], 1)
+        write("ui8_scope_cmd", 1)
     if a.trigger:
-        st.write8(syms["ui8_scope_cmd"][0], 2)
+        write("ui8_scope_cmd", 2)
 
     regions = [syms[n][:2] for n in need if n not in ("i16_scope", "ui8_scope_cmd")]
     mem = st.read(regions)
@@ -67,6 +85,39 @@ def main():
         addr, size = syms[name]
         return bytes(mem[addr + i] for i in range(size))
 
+    # Read effective gains directly, since the display profile may contain zeroes.
+    def scalar(name):
+        return int.from_bytes(raw(name), "little", signed=False)
+
+    for name in ("PI_iq", "PI_id"):
+        if name in syms:
+            kp, ki = struct.unpack_from("<hh", raw(name))
+            print(f"{name} active P/I: {kp}/{ki}")
+    for name in pi_fields[2:]:
+        if name in syms and name != "i16_oc_capture":
+            print(f"{name}: {scalar(name)}")
+    if "RS" in need and "i16_oc_limit" in syms:
+        block = raw("RS")
+        phase = struct.unpack_from("<i", block, 12)[0]
+        ramp = struct.unpack_from("<i", block, 156)[0]
+        limit = max(500, min(1950, phase * 3 // 2))
+        step = max(1, (phase << 16) // (ramp * 16)) if ramp > 0 else 0
+        print(f"phase request limit {phase} counts, ramp {ramp} ms")
+        for name, expected in (("i16_oc_limit", limit), ("i32_ramp_step16", step)):
+            if name in syms and scalar(name) != expected:
+                print(f"MISMATCH {name}: active {scalar(name)}, settings imply {expected}")
+    if "i16_oc_capture" in syms and syms["i16_oc_capture"][1] == 18 and "ui8_oc_trips" in syms and scalar("ui8_oc_trips"):
+        uq, ud, ia, ib, t1, t2, t3, cycles, setup = struct.unpack("<9h", raw("i16_oc_capture"))
+        print(f"last trip: phase counts {ia}, {ib}, {-ia-ib}; Uq/Ud {uq}/{ud}, CCR {t1}/{t2}/{t3}, "
+              f"PWM cycles {cycles & 65535}, setup state {setup}")
+
+    if "i16_oc_input" in need and "ui8_oc_trips" in need:
+        for index in range(min(3, scalar("ui8_oc_trips"))):
+            adc, filt, mapped, iq, cycles, idle = struct.unpack_from("<HHHhHH", raw("i16_oc_input"), index * 12)
+            if not (adc or filt or cycles or idle):
+                continue
+            print(f"trip {index+1}: throttle ADC {adc}, filtered {filt}, idle {idle}, "
+                  f"mapped {mapped}, last PI Iq request {iq} counts, PWM cycles {cycles}")
     # fault log: magic u32, boot u16, head u8, n u8, count u16[EV_COUNT], events {ms u32, code u8, boot u8, value i16}
     log = raw("diag_log")
     magic, boot, head, n = struct.unpack_from("<IHBB", log, 0)
@@ -92,10 +143,24 @@ def main():
           + ("  THROTTLE FAULT" if raw("ui8_throttle_fault")[0] else "")
           + ("" if raw("ui8_int_temp_calibrated")[0] else "  (controller temperature not calibrated)"))
 
+    if hybrid:
+        for name in ("ui8_hyb_mode", "ui8_hyb_sw", "ui8_hyb_disagree", "ui8_hyb_losses"):
+            if name in syms:
+                print(f"{name}: {raw(name)[0]}")
+        dbg = raw("ui8_hyb_dbg")
+        # Before the slot counter existed, the saturated loss count also selected the slot.
+        cursor = next((raw(k)[0] for k in ("ui8_hyb_slot", "ui8_hyb_losses") if k in syms), 0)
+        for i in range(4):
+            slot = (cursor + i) % 4
+            reason, hall, speed, cycles = dbg[4 * slot:4 * slot + 4]
+            if reason:
+                why = {1: "invalid pins", 2: "missing edge"}.get(reason & 15, "unknown")
+                print(f"slot {slot}: {why}, mode {reason >> 4}, hall {hall}, "
+                      f"speed_byte {speed}, cycles {cycles}{'+' if cycles == 255 else ''}")
     state = raw("ui8_scope_state")[0]
     cause = raw("ui8_scope_cause")[0]
     print(f"scope: {SCOPE_STATES[state] if state < 4 else state}, every {raw('ui8_scope_decim')[0]}. FOC cycle"
-          + (f", trigger: {EVENTS.get(cause, cause)}" if state >= 2 else ""))
+          + (f", trigger: {'Hall loss' if hybrid and cause == 10 else EVENTS.get(cause, cause)}" if state >= 2 else ""))
     if state == 3:
         addr, size = syms["i16_scope"]
         smem = st.read([(addr, size)])
@@ -104,10 +169,12 @@ def main():
         data = bytes(smem[addr + i] for i in range(size))
         pos = struct.unpack("<H", raw("ui16_scope_pos"))[0]
         with open(a.csv, "w") as f:
-            f.write("sample,i_q,i_d,u_q,angle_deg\n")
+            f.write("sample,i_q,i_d,mode,hall,weight_pct,angle_deg\n" if hybrid else
+                    "sample,i_q,i_d,u_q,angle_deg\n")
             for k in range(SCOPE_N):
                 iq, idd, uq, ang = struct.unpack_from("<hhhh", data, 8 * ((pos + k) % SCOPE_N))
-                f.write(f"{k - SCOPE_N // 4},{iq},{idd},{uq},{ang * 180 / 32768:.1f}\n")
+                ch3 = f"{uq >> 12},{(uq >> 8) & 7},{(uq & 255) * 100 / 128:.2f}" if hybrid else str(uq)
+                f.write(f"{k - SCOPE_N // 4},{iq},{idd},{ch3},{ang * 180 / 32768:.1f}\n")
         print(f"scope saved to {a.csv} (sample 0 = trigger)")
 
 

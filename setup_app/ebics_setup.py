@@ -14,14 +14,17 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bike_profiles import Profiles
+import controller_read
+from lab_pages import ScopePage, SimPage
 import ebics_core as core  # noqa: E402
 import kunteng_core as kt  # noqa: E402
 import kt_live  # noqa: E402
 
-LAST_CONTROLLER_FILE = Path(__file__).resolve().parent / "last_controller.txt"
+LAST_CONTROLLER_FILE = core.APP_DIR / "last_controller.txt"
 
 BG = "#f5f6f8"
 SIDEBAR = "#1f2a37"
@@ -243,7 +246,7 @@ def read_fields(var_store, settings, c=core):
                 new[key] = float(str(v).strip().replace(",", "."))
             else:
                 new[key] = str(v).strip()
-        except (ValueError, StopIteration):
+        except (ValueError, OverflowError, StopIteration):
             return f"'{label}' has an invalid value: {v}"
     problems = c.check_settings(new)
     if problems:
@@ -282,6 +285,7 @@ class App(tk.Tk):
         self.live = core.Live(self.stlink)
         self.q = queue.Queue()
         self.after(40, self._pump)
+        self.detect_busy = False
         self.kind = None
         self.core = core
         self.settings = {}
@@ -304,10 +308,14 @@ class App(tk.Tk):
 
     # --- controller choice at start: Lishui (STM32, EBiCS) or Kunteng (STM8, KT firmware)
     def show_chooser(self):
+        if self.detect_busy:
+            messagebox.showinfo("Motor learning", "Please wait for motor learning and installation to finish.")
+            return
         if self.current:
             self.pages[self.current].on_hide()
-        if self.kind:
-            self.save()
+        if self.current == "settings" and not self.pages["settings"].leave():
+            return
+        self.title("IonRiseSetApp")
         Tooltip.close()
         for w in (self.sidebar, self.content):
             if w is not None:
@@ -356,7 +364,13 @@ class App(tk.Tk):
         self.chooser = None
         self.kind = kind
         self.core = kt if kind == "kunteng" else core
-        self.settings = self.core.load_settings()
+        self.profiles = Profiles(self.core, kind)
+        try:
+            self.settings = self.profiles.resume()
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            messagebox.showwarning("Profile", f"Could not open the last profile. Opening Original.\n{exc}")
+            self.settings = self.core.load_settings()
+        self.title(f"IonRiseSetApp   /   {kind.title()}   /   {self.profiles.name}")
         self.build_ui()
 
     def build_ui(self):
@@ -382,9 +396,10 @@ class App(tk.Tk):
         else:
             pages = (("home", "Home", HomePage), ("wizard", "First setup", WizardPage),
                      ("settings", "Settings", SettingsPage), ("flash", "Install firmware", FlashPage),
-                     ("live", "Live data", LivePage), ("tools", "Tools", ToolsPage))
+                     ("live", "Live data", LivePage), ("scope", "Oscilloscope", ScopePage),
+                     ("sim", "Motor simulator", SimPage), ("tools", "Tools", ToolsPage))
         for key, text, cls in pages:
-            b = tk.Button(self.sidebar, text=("  " + text), anchor="w", relief="flat", bd=0, padx=18, pady=10,
+            b = tk.Button(self.sidebar, text=("  " + text), anchor="w", relief="flat", bd=0, padx=18, pady=6,
                           font=("Segoe UI", 11), fg="white", bg=SIDEBAR, activebackground=SIDEBAR_ACTIVE,
                           activeforeground="white", cursor="hand2", command=lambda k=key: self.show(k))
             b.pack(fill="x")
@@ -423,6 +438,11 @@ class App(tk.Tk):
         s.configure("Horizontal.TProgressbar", thickness=18)
 
     def show(self, key):
+        if self.detect_busy:
+            messagebox.showinfo("Motor learning", "Please wait for motor learning and installation to finish.")
+            return
+        if self.current == "settings" and not self.pages["settings"].leave():
+            return
         Tooltip.close()
         if self.current:
             self.pages[self.current].pack_forget()
@@ -461,10 +481,14 @@ class App(tk.Tk):
 
     def save(self):
         if self.kind:
-            self.core.save_settings(self.settings)
+            self.profiles.save(self.settings)
 
     def _close(self):
-        self.save()
+        if self.detect_busy:
+            messagebox.showinfo("Motor learning", "Please wait for motor learning and installation to finish.")
+            return
+        if self.current == "settings" and not self.pages["settings"].leave():
+            return
         self.destroy()
 
 
@@ -526,8 +550,23 @@ class SettingsPage(Page):
         ttk.Label(top, text="Settings", style="H1.TLabel").pack(side="left")
         ttk.Button(top, text="Save + install firmware", style="Accent.TButton", command=self.save_install).pack(side="right")
         ttk.Button(top, text="Save", command=self.save).pack(side="right", padx=8)
+        if app.kind == "lishui":
+            self.read_btn = ttk.Button(top, text="Read", command=self.read_controller)
+            self.read_btn.pack(side="right")
+            Tooltip(self.read_btn, "Read active settings and PI gains via ST-Link into a new local profile.")
         ttk.Label(self, text="Hover over a setting for an explanation. Changes take effect after installing the firmware.",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+        row = ttk.Frame(self)
+        row.pack(fill="x", pady=(0, 10))
+        ttk.Label(row, text="Profile").pack(side="left", padx=(0, 10))
+        self.profile_box = ttk.Combobox(row, state="readonly", width=25)
+        self.profile_box.pack(side="left", fill="x", expand=True)
+        self.profile_box.bind("<<ComboboxSelected>>", lambda e: self.profile_action("switch"))
+        self.profile_box.bind("<MouseWheel>", lambda e: "break")
+        for label, action in (("New", "new"), ("Save as...", "copy"), ("Rename", "rename")):
+            btn = ttk.Button(row, text=label, command=lambda a=action: self.profile_action(a))
+            btn.pack(side="left", padx=(6, 0))
+        self.rename_btn = btn
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True)
         bar = ttk.Frame(self, style="Page.TFrame")
@@ -535,16 +574,99 @@ class SettingsPage(Page):
         if hasattr(app.core, "import_java_ini"):
             ttk.Button(bar, text="Import old Java settings (.ini)", command=self.import_ini).pack(side="left", padx=(0, 8))
         ttk.Button(bar, text="Export profile", command=self.export).pack(side="left")
-        ttk.Button(bar, text="Load profile", command=self.load).pack(side="left")
+        ttk.Button(bar, text="Import JSON", command=self.load).pack(side="left")
         ttk.Button(bar, text="Reset to defaults", command=self.reset).pack(side="right")
         self.vars = {}
 
+    def read_controller(self):
+        app = self.app
+        base = app.settings.copy()
+        identity = app.profiles, app.profiles.name
+        self.read_btn.state(["disabled"])
+        self.read_btn.configure(text="Reading...")
+        def done(result):
+            if not self.winfo_exists():
+                return
+            self.read_btn.state(["!disabled"])
+            self.read_btn.configure(text="Read")
+            if app.current != "settings" or identity != (app.profiles, app.profiles.name):
+                return
+            if isinstance(result, Exception):
+                messagebox.showerror("Read controller", str(result))
+                return
+            data, summary = result
+            if messagebox.askokcancel("Controller settings", summary+"\n\nOpen as a new profile?"):
+                self.profile_action("import",data,time.strftime("Controller %Y-%m-%d %H-%M-%S"))
+        app.bg(lambda:controller_read.read(app.stlink,base),done)
+
+    def refresh_profile(self):
+        store = self.app.profiles
+        self.profile_box.configure(values=store.names())
+        self.profile_box.set(store.name)
+        self.rename_btn.state(["disabled" if store.name == store.original else "!disabled"])
+        self.app.title(f"IonRiseSetApp   /   {self.app.kind.title()}   /   {store.name}")
+
+    def snapshot(self):
+        return {key: var.get() for key, var in self.vars.items()}
+
+    def leave(self):
+        if self.snapshot() == self.saved:
+            return True
+        answer = messagebox.askyesnocancel("Unsaved settings",
+                    f"Save changes to {self.app.profiles.name} before leaving?")
+        if answer is None:
+            return False
+        return self.save() if answer else True
+
+    def profile_action(self, action, imported=None, initial=""):
+        store = self.app.profiles
+        target = self.profile_box.get()
+        self.profile_box.set(store.name)
+        try:
+            if action == "switch":
+                if target == store.name:
+                    return
+                s = store.load(target)
+                if not self.leave():
+                    return
+                store.activate(target)
+            else:
+                if action == "copy":
+                    s = self.app.settings.copy()
+                    err = read_fields(self.vars, s, self.app.core)
+                    if err:
+                        raise ValueError(err)
+                elif action == "new":
+                    s = self.app.core.default_settings()
+                elif action == "import":
+                    s = store.validate(imported)
+                name = simpledialog.askstring("Profile", "Profile name", parent=self,
+                            initialvalue=store.name if action == "rename" else initial)
+                if not name or not name.strip():
+                    return
+                name = name.strip()
+                if action == "rename":
+                    if name != store.name:
+                        store.rename(name)
+                    return
+                store.unused(name)
+                if action != "copy" and not self.leave():
+                    return
+                s = store.create(name, s)
+            self.app.settings = s
+            self.build_tabs()
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            messagebox.showerror("Profile", str(exc))
+        finally:
+            self.refresh_profile()
+
     def on_show(self):
+        self.refresh_profile()
         self.build_tabs()
 
     def build_tabs(self):
         for t in self.nb.tabs():
-            self.nb.forget(t)
+            self.nametowidget(t).destroy()
         self.vars = {}
         for section, title in (("basic", "Basic"), ("advanced", "Advanced"), ("expert", "Expert (motor control)")):
             outer = ttk.Frame(self.nb, style="Page.TFrame")
@@ -563,7 +685,7 @@ class SettingsPage(Page):
                           foreground=WARN).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
             row = 1
             for f in self.app.core.FIELDS:
-                if f[4] != section:
+                if f[4] != section or f[0] == "sensorless":
                     continue
                 lab = ttk.Label(frame, text=f[1])
                 lab.grid(row=row, column=0, sticky="w", pady=4, padx=(0, 14))
@@ -575,13 +697,21 @@ class SettingsPage(Page):
                 Tooltip(lab, f[6]); Tooltip(w, f[6])
                 row += 1
             self.nb.add(outer, text=title)
+        self.saved = self.snapshot()
 
     def save(self):
-        err = read_fields(self.vars, self.app.settings, self.app.core)
+        new = self.app.settings.copy()
+        err = read_fields(self.vars, new, self.app.core)
         if err:
             messagebox.showerror("Settings", err)
             return False
-        self.app.save()
+        try:
+            self.app.profiles.save(new)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Save profile", str(exc))
+            return False
+        self.app.settings = new
+        self.saved = self.snapshot()
         return True
 
     def save_install(self):
@@ -594,13 +724,11 @@ class SettingsPage(Page):
                                        filetypes=[("Java configurator settings", "*.ini")])
         if p:
             try:
-                self.app.settings = core.import_java_ini(p)
+                data = core.import_java_ini(p)
             except (OSError, ValueError, IndexError) as e:
                 messagebox.showerror("Import", f"Could not read this file:\n{e}")
                 return
-            self.app.save()
-            self.build_tabs()
-            messagebox.showinfo("Import", "Settings imported. Check the Basic tab, then save.")
+            self.profile_action("import", data, Path(p).stem)
 
     def export(self):
         if not self.save():
@@ -612,11 +740,12 @@ class SettingsPage(Page):
     def load(self):
         p = filedialog.askopenfilename(filetypes=[("EBiCS profile", "*.json")])
         if p:
-            s = self.app.core.default_settings()
-            s.update(core.json.loads(Path(p).read_text(encoding="utf-8")))
-            self.app.settings = s
-            self.app.save()
-            self.build_tabs()
+            try:
+                data = core.json.loads(Path(p).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Import", str(exc))
+                return
+            self.profile_action("import", data, Path(p).stem)
 
     def reset(self):
         if messagebox.askyesno("Reset", "Reset all settings to the defaults?"):
@@ -629,16 +758,17 @@ class SettingsPage(Page):
 # install firmware
 # ============================================================================================
 
-def build_and_flash(app, log, compile_first=True):
+def build_and_flash(app, log, compile_first=True, settings=None):
     """Background job. Returns True on success."""
-    problems = core.check_settings(app.settings)
+    settings = app.settings.copy() if settings is None else settings
+    problems = core.check_settings(settings)
     if problems:
         for pr in problems:
             log("ERROR: " + pr)
         return False
     if compile_first:
         log("--- building firmware ---")
-        if not core.build_firmware(app.settings, log=log):
+        if not core.build_firmware(settings, log=log):
             return False
     if not core.HEX_FILE.is_file():
         log("ERROR: no compiled firmware found")
@@ -674,10 +804,13 @@ class FlashPage(Page):
     def on_show(self):
         s = self.app.settings
         disp = next(d[2] for d in core.DISPLAYS if d[0] == s["display"])
-        self.summary.configure(text=f"Display: {disp}\nMotor current {s['phase_current_a']} A, battery current "
+        self.summary.configure(text=f"Profile {self.app.profiles.name}  /  {'Sensorless' if s['sensorless'] else 'Hall + observer'}\nDisplay: {disp}\nMotor current {s['phase_current_a']} A, battery current "
                                     f"{s['battery_current_a']} A, speed limit {s['speed_limit']} km/h")
 
     def install(self, compile_first=True):
+        if not compile_first and not messagebox.askyesno("Install last build",
+                "The last build may use a different profile. Install it unchanged?", default="no"):
+            return
         self.btn.state(["disabled"]); self.btn2.state(["disabled"])
         self.log.clear()
         self.result.configure(text="Working ...", foreground=MUTED)
@@ -688,7 +821,8 @@ class FlashPage(Page):
             ok = ok is True
             self.result.configure(text="Done - firmware installed" if ok else "Failed - see the log",
                                   foreground=OK if ok else BAD)
-        self.app.bg(lambda: build_and_flash(self.app, log, compile_first), done)
+        settings = self.app.settings.copy()
+        self.app.bg(lambda: build_and_flash(self.app, log, compile_first, settings), done)
 
 
 # ============================================================================================
@@ -914,17 +1048,21 @@ class KtFlashPage(Page):
         self.log.clear()
         self.result.configure(text="Working ...", foreground=MUTED)
         log = lambda l: self.app.ui(lambda: self.log.add(l))
-        self.app.bg(lambda: kt.write_settings(self.app.settings, log),
+        settings = self.app.settings.copy()
+        self.app.bg(lambda: kt.write_settings(settings, log),
                     lambda ok: self.result.configure(text="Settings written, controller restarted" if ok is True
                                                      else "Failed - see the log", foreground=OK if ok is True else BAD))
 
     def on_show(self):
         s = self.app.settings
         ctrl = next(o[0] for o in kt.CHOICES["controller"] if o[1] == s["controller"])
-        self.summary.configure(text=f"{ctrl}\n{s['cells']}S battery, motor current {s['motor_current_a']} A, "
+        self.summary.configure(text=f"Profile {self.app.profiles.name}\n{ctrl}\n{s['cells']}S battery, motor current {s['motor_current_a']} A, "
                                     f"regen {s['regen_current_a']} A")
 
     def install(self, compile_first=True):
+        if not compile_first and not messagebox.askyesno("Install last build",
+                "The last build may use a different profile. Install it unchanged?", default="no"):
+            return
         for b in (self.btn, self.btn2, self.btn3):
             b.state(["disabled"])
         self.log.clear()
@@ -937,7 +1075,8 @@ class KtFlashPage(Page):
             ok = ok is True
             self.result.configure(text="Done - firmware installed. Test with the wheel lifted." if ok else
                                   "Failed - see the log", foreground=OK if ok else BAD)
-        self.app.bg(lambda: kt.build_and_flash(self.app.settings, log, compile_first), done)
+        settings = self.app.settings.copy()
+        self.app.bg(lambda: kt.build_and_flash(settings, log, compile_first), done)
 
 
 class KtLivePage(Page):
@@ -1293,8 +1432,7 @@ class WizardPage(Page):
         form.pack(anchor="w")
         self.vars = {}
         keys = ["display", "battery", "full_voltage_v", "voltage_min_v", "wheel", "wheel_mm", "speed_limit",
-                "phase_current_a", "battery_current_a", "pas_magnets", "torque_sensor", "throttle", "legal_mode",
-                "sensorless"]
+                "phase_current_a", "battery_current_a", "pas_magnets", "torque_sensor", "throttle", "legal_mode"]
         for r, key in enumerate(keys):
             f = core.FIELD_BY_KEY[key]
             lab = ttk.Label(form, text=f[1])
@@ -1321,6 +1459,7 @@ class WizardPage(Page):
         return True
 
     def s_install(self):
+        # Always start learning with the Hall-capable image, even for an old sensorless profile.
         self.head.configure(text="Install the firmware")
         self.text("The firmware is now built for your bike and installed on the controller. This takes about a minute.")
         st = self.status()
@@ -1328,9 +1467,9 @@ class WizardPage(Page):
         bar.pack(anchor="w")
         log = LogBox(self.body, height=12)
         log.pack(fill="both", expand=True, pady=10)
-        self._install_into(st, bar, log, compile_first=True)
+        self._install_into(st, bar, log, compile_first=True, learn=True)
 
-    def _install_into(self, st, bar, log, compile_first):
+    def _install_into(self, st, bar, log, compile_first, learn=False):
         self.block()
         bar.start(12)
         st.configure(text="Working ...", foreground=MUTED)
@@ -1343,7 +1482,10 @@ class WizardPage(Page):
             else:
                 st.configure(text="Installing failed - see the log below.", foreground=BAD)
                 ttk.Button(self.body, text="Try again", command=self.render).pack(anchor="w")
-        self.app.bg(lambda: build_and_flash(self.app, lambda l: self.app.ui(lambda: log.add(l)), compile_first), done)
+        settings = self.app.settings.copy()
+        if learn:
+            settings.update(sensorless=False, param_id=False)
+        self.app.bg(lambda: build_and_flash(self.app, lambda l: self.app.ui(lambda: log.add(l)), compile_first, settings), done)
 
     def next(self):
         if self.steps[self.i] == self.s_bike and not self._save_bike():
@@ -1434,11 +1576,10 @@ class WizardPage(Page):
 
     def s_calibrate(self):
         self.head.configure(text="Motor calibration")
-        if self.app.settings.get("sensorless"):
-            self.s_measure_motor()
-            return
-        self.text("The controller now finds the position of the motor's hall sensors and measures the motor. "
-                  + WARN_FIRST_BACK)
+        self.text("Automatic motor learning. "+WARN_FIRST_BACK)
+        self.text("If both scans find no Hall signals, the app installs a measuring image, spins the motor again "
+                  "and installs sensorless firmware after a successful measurement. A disconnected Hall plug can "
+                  "look identical. Keep clear throughout the procedure.",style="Muted.TLabel")
         checks = [tk.BooleanVar()]
         ttk.Checkbutton(self.body, text=CAL_CHECK, variable=checks[0]).pack(anchor="w", padx=10, pady=2)
         st = self.status()
@@ -1469,9 +1610,14 @@ class WizardPage(Page):
             def kick():
                 if not self.app.live.load_symbols():
                     return "firmware information missing - install the firmware first (previous step)"
+                if "ui8_sensorless_running" in self.app.live.syms or "ui8_setup_no_halls" not in self.app.live.syms:
+                    return "install the automatic learning firmware in the previous step first"
+                controller_read.verify(self.app.stlink, core.FLASHED_ELF)
                 snap = self.app.live.snapshot()
                 if not snap:
                     return None
+                if any(snap.get(k) != 0 for k in ("ui8_overcurrent","ui8_phase_fault","ui8_throttle_fault","brake_flag","MS.i_q_setpoint")):
+                    return "check throttle, brake, phase faults and current request"
                 if snap.get("ui32_setup_magic") != core.SETUP_MAGIC:
                     return "the controller runs an old firmware - go back and install the firmware"
                 return self.app.live.start_calibration() or None
@@ -1479,60 +1625,55 @@ class WizardPage(Page):
         btn = ttk.Button(self.body, text="Start calibration", style="Accent.TButton", command=start)
         btn.pack(anchor="w", pady=10)
 
-    def s_measure_motor(self):
-        """Sensorless: a measuring firmware finds resistance, inductance and flux linkage, they go into the settings,
-        then the normal firmware is installed again."""
-        s = self.app.settings
-        self.text("Sensorless motor: the controller needs the motor's resistance, inductance and flux linkage. "
-                  "A measuring firmware is installed for a minute, measures them, and then your normal firmware "
-                  "is installed again with the measured values.")
-        self.text("Now: resistance %s, inductance %s, flux linkage %s (observer units, Settings > Expert)." %
-                  (s.get("resistance"), s.get("inductance"), s.get("flux_linkage")), style="Muted.TLabel")
-        ok_var = tk.BooleanVar()
-        ttk.Checkbutton(self.body, text="The wheel is lifted and spins freely, the brake is released, hands and "
-                                        "cables are away from the wheel", variable=ok_var).pack(anchor="w", padx=10, pady=4)
-        st = self.status()
-        bar = ttk.Progressbar(self.body, mode="indeterminate", length=px(500))
-        bar.pack(anchor="w")
-        log = LogBox(self.body, height=10)
-        log.pack(fill="both", expand=True, pady=8)
+    def sensorless_learning(self, st, bar, detail, btn):
+        app = self.app
+        app.detect_busy = True
+        self.block()
+        for b in (self.retry_btn,self.back_btn,self.skip_btn,btn):
+            b.state(["disabled"])
+        st.configure(text="No Hall edges. Measuring sensorless motor parameters ...", foreground=ACCENT)
+        bar.configure(mode="indeterminate")
+        bar.start(12)
+        candidate = dict(app.settings, sensorless=True)
+        candidate.pop("param_id",None)
 
-        def ui_log(line):
-            self.app.ui(lambda: log.add(line))
+        def log(text):
+            app.ui(lambda:detail.configure(text=text))
 
         def job():
-            res = core.measure_motor(self.app.settings, self.app.stlink, self.app.live, ui_log)
+            # Recheck at rest before changing the image. Never infer absence from a timeout.
+            time.sleep(2)
+            fresh = app.live.snapshot()
+            if not fresh or not controller_read.no_halls(fresh):
+                return "Check motor inputs. Automatic installation cancelled."
+            res = core.measure_motor(candidate,app.stlink,app.live,log)
             if not isinstance(res, dict):
-                ui_log("--- installing the normal firmware again ---")
-                build_and_flash(self.app, ui_log)
                 return res
-            core.apply_motor_params(self.app.settings, res)
-            self.app.save()
-            ui_log("--- installing the normal firmware with the measured values ---")
-            return res if build_and_flash(self.app, ui_log) else "the measured values are saved, but installing failed"
+            core.apply_motor_params(candidate,res)
+            log("Installing sensorless firmware with measured motor values ...")
+            if not build_and_flash(app,log,True,candidate):
+                return "Final installation failed. Reinstall from the previous step."
+            return res
 
-        def done(res):
+        def done(result):
+            app.detect_busy = False
             bar.stop()
-            btn.state(["!disabled"])
-            if isinstance(res, dict):
-                st.configure(text="✔  Measured: %d mOhm, %d uH, %.2f mWb - saved and installed." %
-                             (res["i32_pid_r_mohm"], res["i32_pid_l_uh"], res["i32_pid_flux_uwb"] / 1000.0),
-                             foreground=OK)
+            self.back_btn.state(["!disabled"])
+            self.retry_btn.state(["!disabled"])
+            if isinstance(result,dict):
+                app.settings = candidate
+                try:
+                    app.save()
+                except OSError as exc:
+                    messagebox.showerror("Profile",f"Firmware installed. Could not save profile. {exc}")
+                st.configure(text="Sensorless firmware installed and verified.",foreground=OK)
+                detail.configure(text="R %d mOhm    L %d uH    Flux %.2f mWb" %
+                    (result["i32_pid_r_mohm"],result["i32_pid_l_uh"],result["i32_pid_flux_uwb"]/1000))
                 self.block(False)
             else:
-                st.configure(text="✖  " + str(res), foreground=BAD)
-
-        def start():
-            if not ok_var.get():
-                messagebox.showinfo("Measure the motor", "Please confirm the safety point first.")
-                return
-            btn.state(["disabled"])
-            bar.start(12)
-            st.configure(text="Working ... (about 2 minutes)", foreground=MUTED)
-            self.app.bg(job, done)
-        btn = ttk.Button(self.body, text="Measure the motor", style="Accent.TButton", command=start)
-        btn.pack(anchor="w", pady=6)
-        ttk.Label(self.body, text="You can skip this step and keep the values in Settings.", style="Muted.TLabel").pack(anchor="w")
+                st.configure(text="Motor learning stopped.",foreground=BAD)
+                detail.configure(text=str(result)+"   Do not ride. Go back to install the learning image again.")
+        app.bg(job,done)
 
     def poll_calibration(self, st, bar, detail, btn):
         if not self.polling:
@@ -1582,6 +1723,10 @@ class WizardPage(Page):
                 detail.configure(text="The wheel speeds up to full speed. This can take a few minutes. Keep clear of the wheel.")
                 bar["value"] = prog
             elif state == 4:
+                if controller_read.no_halls(snap):
+                    self.polling = False
+                    self.sensorless_learning(st,bar,detail,btn)
+                    return
                 found = snap.get("ui8_setup_halls_found") or 0
                 st.configure(text="✖  Calibration failed: not all hall sensor positions were found.", foreground=BAD)
                 detail.configure(text=f"Found {bin(found).count('1')} of 6. Check the hall sensor plug (5 thin wires) "
@@ -1590,6 +1735,9 @@ class WizardPage(Page):
                 self.polling = False
                 return
             elif state == 3:
+                if self.app.settings.get("sensorless"):
+                    self.app.settings["sensorless"] = False
+                    self.app.save()
                 bar["value"] = 100
                 if halls == self.cal["last_halls"]:
                     self.cal["stopped_since"] = self.cal["stopped_since"] or time.time()

@@ -80,7 +80,9 @@ typedef struct {
 	int32_t fw_voltage_pct;         // 172  field weakening: voltage use kept for the current control, %, 0 = 90 %
 	int32_t melody_pct;             // 176  startup melody volume, % of ph_current_max, 0 = off (MELODY_PCT)
 	uint8_t assist_pct[8];          // 180  phase current of assist levels 1..5 in % (bytes 5..7: 0), 0 = 20 % per level
-	uint32_t reserved[16];          // 188  0
+	int32_t cur_gain_p;             // 188  current controllers (Iq, Id) P gain from the motor detect, 0 = config.h
+	int32_t cur_gain_i;             // 192  I gain, 0 = config.h (P_FACTOR_I_Q / I_FACTOR_I_Q)
+	uint32_t reserved[14];          // 196  0
 	uint32_t crc;                   // 252  CRC-32 (IEEE, like zlib) of bytes 0..251
 } ebics_settings_t;
 

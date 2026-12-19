@@ -27,3 +27,6 @@ __pycache__/
 /setup_app/my_kunteng.json
 /setup_app/last_controller.txt
 /kunteng/build/
+
+/IonRiseSetApp-new.exe
+/setup_app/profiles/

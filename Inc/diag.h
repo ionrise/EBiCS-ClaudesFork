@@ -9,6 +9,7 @@
  *   scope       256 samples of i_q, i_d, u_q and the rotor angle from the FOC interrupt, frozen 3/4 of the
  *               buffer after a trigger (overcurrent, stall, throttle fault, sensorless sync lost, or SWD).
  *               Armed at power-up, so the first fault of a ride is captured.
+ *               Hybrid: channel 3 holds mode [13:12], Hall [10:8], weight/2 [7:0]; default decimation 8.
  *
  * This file is part of EBiCS, GPL v3 or later.
  */

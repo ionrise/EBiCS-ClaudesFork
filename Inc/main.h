@@ -44,6 +44,7 @@
 /* Includes ------------------------------------------------------------------*/
 
 /* USER CODE BEGIN Includes */
+#include "config.h"   // generated values take precedence over the fallbacks below
 #include <arm_math.h>
 #include "settings.h"   // runtime settings block (RS)
 
