@@ -7,6 +7,18 @@ import ebics_core as core
 
 
 class ControllerTests(unittest.TestCase):
+    def test_manual_pi(self):
+        s = dict(core.default_settings(), display="IONRISE", manual_current_pi=True,
+                 p_iq="107", i_iq="6", p_id="107", i_id="6")
+        self.assertIn("#define ION_MANUAL_PI 1", core.generate_config_h(s))
+        read = cr.unpack(core.settings_block(s), s, 38, False)
+        self.assertTrue(read["manual_current_pi"])
+        self.assertEqual((read["p_iq"], read["i_id"]), ("107", "6"))
+        self.assertTrue(core.check_settings(dict(s, i_id="7")))
+        auto = dict(s, manual_current_pi=False)
+        self.assertFalse(cr.unpack(core.settings_block(auto), s, 38, False)["manual_current_pi"])
+        self.assertNotIn("ION_MANUAL_PI", core.generate_config_h(auto))
+
     def test_roundtrip(self):
         for sensorless in (False,True):
             s = core.default_settings()

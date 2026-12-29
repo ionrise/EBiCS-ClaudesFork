@@ -745,7 +745,7 @@ class SettingsPage(Page):
                 "Temperature": "ntc_pullup_ohm motor_temp_derate motor_temp_max",
                 "Pedal sensors": "torque_on_ad1 ts_coef pas_timeout ramp_end dirdet frac_high frac_low",
                 "Throttle": "throttle_offset throttle_max speed_throttle",
-                "Current & speed PI": "p_iq i_iq p_id i_id p_speed i_speed speedfilter",
+                "Current & speed PI": "manual_current_pi p_iq i_iq p_id i_id p_speed i_speed speedfilter",
                 "Rotor tracking": "pll p_pll i_pll spdshft sixstep spec_angle",
                 "Motor observer": "inductance resistance flux_linkage gamma obs_angle_deg",
                 "PWM & sampling": "timer_period trigger_offset trigger_default disable_dyn_adc",

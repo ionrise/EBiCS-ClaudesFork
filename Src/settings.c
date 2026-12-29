@@ -39,6 +39,10 @@ ebics_settings_t RS;
 volatile uint8_t ui8_settings_source = 0;
 
 static const ebics_settings_t settings_default = {
+#ifdef ION_MANUAL_PI
+    .cur_gain_p = P_FACTOR_I_Q,
+    .cur_gain_i = I_FACTOR_I_Q,
+#endif
 	.magic = EBICS_SETTINGS_MAGIC,
 	.version = EBICS_SETTINGS_VERSION,
 	.size = EBICS_SETTINGS_SIZE,

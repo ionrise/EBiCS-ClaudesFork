@@ -97,9 +97,12 @@ uint8_t ionc_port_motor_stopped(void)
 void ionc_port_control(const uint8_t *req)
 {
 	uint16_t limit = ion_get16(req + ION_TQ_SPEED_LIMIT);
-	if (!req[ION_TQ_ASSIST]) ION.stop = 0;
+	extern volatile uint16_t adcData[9];
+    extern uint16_t ui16_throttle_offset;
+    if (!req[ION_TQ_ASSIST] && !(req[ION_TQ_FLAGS]&ION_CF_WALK) &&
+        !uint16_mapped_throttle && adcData[1]<=ui16_throttle_offset+20) ION.stop=0;
 	MS.assist_level = ION.stop ? 0 : req[ION_TQ_ASSIST];       // 0..255, same path as KM5S
-	ION.walk = (req[ION_TQ_FLAGS] & ION_CF_WALK) ? 1 : 0;
+	ION.walk = !ION.stop && (req[ION_TQ_FLAGS] & ION_CF_WALK) ? 1 : 0;
 	ui8_Push_Assist_flag = ION.walk;
 	ION.walk_x10 = req[ION_TQ_WALK_SPEED];
 	HAL_GPIO_WritePin(LIGHT_GPIO_Port, LIGHT_Pin, (req[ION_TQ_FLAGS] & ION_CF_LIGHT) ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -119,6 +122,7 @@ static void stop_learning(void) {
 void ionc_port_link_lost(void)
 {
     stop_learning();
+    ION.stop=1;
 	MS.assist_level = 0;
 	ION.walk = 0;
 	ui8_Push_Assist_flag = 0;
@@ -238,7 +242,7 @@ uint8_t ionc_port_action(uint8_t action, const uint8_t *arg)
 {
 	(void) arg;
 	if (drive_fault) return ION_E_BUSY;
-	if(action==ION_ACT_MOTOR_STOP) { stop_learning(); ION.stop=1; MS.assist_level=0; return ION_OK; }
+	if(action==ION_ACT_MOTOR_STOP) { ionc_port_link_lost(); return ION_OK; }
     if(ui8_setup_state==1 || ui8_setup_state==2 || ui8_overcurrent) return ION_E_BUSY;
     switch (action) {
 	case ION_ACT_REBOOT:

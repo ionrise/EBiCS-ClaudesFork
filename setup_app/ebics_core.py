@@ -260,6 +260,8 @@ FIELDS = [
     ("p_pll", "PLL P (shift)", "int", 10, "expert", "", ""),
     ("i_pll", "PLL I (shift)", "int", 10, "expert", "", ""),
     ("spdshft", "PLL speed shift", "int", 0, "expert", "", ""),
+    ("manual_current_pi", "Keep manual PI (IONRISE)", "bool", False, "expert", "",
+     "Use the same manual P and I for both axes instead of the learned values on IONRISE Hall. Leave off to learn gains."),
     ("p_iq", "Iq P gain", "str", "500", "expert", "", ""),
     ("i_iq", "Iq I gain", "str", "20", "expert", "", ""),
     ("p_id", "Id P gain", "str", "500", "expert", "", ""),
@@ -404,7 +406,18 @@ def check_settings(s):
         p.append("FW speed limit must be 0 ... 60000 electrical RPM.")
     if not 50 <= int(s.get("fw_voltage_pct", 90)) <= 98:
         p.append("Field weakening voltage use must be 50 ... 98 %.")
+    if s.get("manual_current_pi"):
+        try:
+            gains = [int(str(s[k])) for k in ("p_iq", "i_iq", "p_id", "i_id")]
+            if gains[:2] != gains[2:] or not (1 <= gains[0] <= 20000 and 1 <= gains[1] <= 2000):
+                raise ValueError
+        except (ValueError, KeyError):
+            p.append("Manual PI requires equal Iq and Id gains, P 1..20000 and I 1..2000.")
     return p
+
+
+def manual_pi(s):
+    return s.get("display") == "IONRISE" and not s.get("sensorless") and s.get("manual_current_pi")
 
 
 def generate_config_h(s):
@@ -478,6 +491,8 @@ def generate_config_h(s):
     flag(s["torque_sensor"], "#define TS_MODE")
     flag(s["torque_on_ad1"], "#define TQONAD1")
     d("DISPLAY_TYPE", display_define)
+    if manual_pi(s):
+        d("ION_MANUAL_PI", 1)
     flag(s["disable_dyn_adc"], "#define DISABLE_DYNAMIC_ADC")
     d("SPEED_PLL", 1 if s["pll"] else 0)
     flag(s["speed_throttle"], "#define SPEEDTHROTTLE")
@@ -577,6 +592,8 @@ def settings_block(s):
     body = struct.pack("<IHHI", SETTINGS_MAGIC, SETTINGS_VERSION, SETTINGS_BLOCK_SIZE, f)
     body += struct.pack(f"<{len(SETTINGS_FIELDS)}i", *[v[k] for k in SETTINGS_FIELDS])
     body += bytes(196 - len(body))  # preserve motor gain slots at 188/192
+    if manual_pi(s):
+        body = body[:188] + struct.pack("<ii", int(s["p_iq"]), int(s["i_iq"]))
     body += struct.pack("<I", int(s.get("fw_erpm", 0)))
     body += bytes(SETTINGS_BLOCK_SIZE - 4 - len(body))
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
@@ -602,6 +619,12 @@ def build_firmware(settings, log=print, root=None):
             return False
         number = int(version[1], 16)
         log(f"IONRISE Hall {number >> 8}.{number & 255} bench build, FW disabled, torque taper to 10800 eRPM")
+        if check_settings(settings):
+            log("ERROR: " + " / ".join(check_settings(settings)))
+            return False
+        if (settings["timer_period"], settings["trigger_default"], cal_i_ma(settings["cal_i"])) != (2028, 2020, 38):
+            log("ERROR: IONRISE Hall bench timing requires period 2028, trigger 2020 and 38 mA/count.")
+            return False
         if settings.get("speed_throttle") or settings.get("disable_dyn_adc"):
             log("ERROR: this board requires dynamic current sampling and current-mode throttle.")
             return False

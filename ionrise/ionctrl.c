@@ -47,6 +47,9 @@ static void handle(uint16_t now_ms)
 
     if (cmd == ION_CMD_HELLO) {
         if (len < 8) { out[0] = ION_E_LENGTH; goto send; }
+#ifdef ION_HALL_BOARD
+        if (linked && !stale) ionc_port_link_lost();
+#endif
         linked = 0;
         nonce_c = ionc_port_random() ^ ((uint32_t)now_ms << 16) ^ ion_get32(in + 4);
         out[0] = ION_PROTO_MAJOR;

@@ -229,13 +229,24 @@ __attribute__((used)) volatile uint16_t ui16_setup_cal_ma = (CAL_I >> 8);
 volatile uint8_t ui8_setup_hall_spread = 0;
 // field weakening (runPIcontrol): negative Id setpoint (internal current units, live data), its ramp state,
 // the ramp step per FOC cycle, the voltage the current controllers ask for (before the limit, low pass x16)
-volatile int32_t i32_fw_id = 0;
+__attribute__((used)) volatile int32_t i32_fw_id = 0;
 // A rejected rolling start must not become a delayed start.
 static uint8_t restart_blocked;
 #define BENCH_ERPM 10800u
-static int32_t i32_fw_id16 = 0;
-static int32_t i32_fw_step16 = 0;
-static int32_t i32_fw_u_start = 0;
+extern volatile uint16_t ui16_ticks_since_hall;
+static volatile uint8_t hall_overspeed;
+// Independent six-sector period. Ignore partial turns after a pause.
+static void hall_speed_guard(uint16_t dt) {
+    static uint32_t sum;
+    static uint8_t edges;
+    if (ui16_ticks_since_hall>1000) { sum=0; edges=0; hall_overspeed=0; return; }
+    sum+=dt;
+    if (++edges==6) {
+        hall_overspeed = sum <= 30000000u/BENCH_ERPM;
+        edges=0;
+        sum=0;
+    }
+}
 static int32_t i32_u_demand16 = 0;
 // electrical angle advance per FOC cycle (q31), low pass 1/256 (16 ms), every cycle: for the PWM delay compensation
 // (FOC.c) and the complex vector current controller (runPIcontrol)
@@ -563,7 +574,7 @@ static q31_t hybrid_angle(q31_t q31_h, uint8_t ui8_moe) {
 		break;
 	case 2:
 		if (s < HYB_LOSS_MIN) { ui8_hyb_mode = 3; ui8_hyb_edges = 0; }
-		else if (ui8_hyb_edges >= 12 && !ui16_hyb_invalid) { ui8_hyb_mode = 1; ui16_hyb_bad = 0; }   //halls back
+		else if (ui8_hyb_edges >= 12 && !ui16_hyb_invalid && ad < HYB_AGREE) { ui8_hyb_mode = 1; ui16_hyb_bad = 0; }   //halls back
 		break;
 	default:
 		if (ui8_hyb_edges >= 12 && !MS.i_q_setpoint && !ui32_hyb_since_edge) { ui8_hyb_mode = 0; ui16_hyb_agree = 0; }
@@ -718,13 +729,8 @@ int main(void)
 	// a 64 bit division here pulled in ~1 KB of library code)
 	i32_ramp_step16 = (RS.current_ramp_ms > 0) ? (int32_t)(((uint32_t)RS.ph_current_max << 16) / ((uint32_t)RS.current_ramp_ms * 16)) : 0;
 	if (RS.current_ramp_ms > 0 && i32_ramp_step16 < 1) i32_ramp_step16 = 1;
-	// field weakening: fw_current_max in fw_ramp_ms (16 FOC cycles per ms), voltage use to keep
-	if (RS.fw_current_max > RS.ph_current_max) RS.fw_current_max = RS.ph_current_max; //Id alone within the phase current
-	settings_seal(); //also the compiled defaults (no CRC in the table)
-	i32_fw_step16 = (RS.fw_current_max > 0) ? (int32_t)(((uint32_t)RS.fw_current_max << 16) / ((uint32_t)(RS.fw_ramp_ms ? RS.fw_ramp_ms : 500) * 16)) : 0;
-	if (RS.fw_current_max > 0 && i32_fw_step16 < 1) i32_fw_step16 = 1;
-	i32_fw_u_start = (_U_MAX * (RS.fw_voltage_pct ? RS.fw_voltage_pct : 90)) / 100;
-	ui16_throttle_offset = RS.throttle_offset;
+	settings_seal();
+    ui16_throttle_offset = RS.throttle_offset;
 	i8_direction = RS.reverse;
 	uint32_PAS_counter = RS.pas_timeout+1;
 	PAS_IMP_PER_TURN_RECIP_MULTIPLIER = (1 << 8) / RS.pas_imp_per_turn;
@@ -1422,12 +1428,8 @@ int main(void)
 
 					PI_speed.setpoint = uint16_mapped_throttle*100;
 					PI_speed.recent_value = internal_tics_to_speedx100(uint32_tics_filtered>>3);
-					if (PI_speed.setpoint && !ui8_overcurrent
-#ifdef HYBRID
-						&& ui8_hyb_mode != 3
-#endif
-					) SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
-					if (internal_tics_to_speedx100(uint32_tics_filtered>>3)<300){//control current slower than 3 km/h
+					// Use only the common guarded bridge enable path.
+                    if (internal_tics_to_speedx100(uint32_tics_filtered>>3)<300){//control current slower than 3 km/h
 						PI_speed.limit_i=100;
 						PI_speed.limit_output=100;
 						int32_temp_current_target = PI_control(&PI_speed);
@@ -1480,7 +1482,8 @@ int main(void)
 			else VESC.cmd_active=0;
 #endif
 #if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
-			if(ION.power_pct<100 && int32_temp_current_target>0) int32_temp_current_target=(int32_temp_current_target*ION.power_pct)/100; //power limit of the display
+			if (ION.stop && int32_temp_current_target>0) int32_temp_current_target=0;
+            else if(ION.power_pct<100 && int32_temp_current_target>0) int32_temp_current_target=(int32_temp_current_target*ION.power_pct)/100; //power limit of the display
 #endif
 			//soft ramp down of the motor current when the battery voltage approaches the cutoff (all modes: PAS, throttle, push, VESC, display)
 			if(!brake_flag && int32_temp_current_target>0){
@@ -1569,7 +1572,7 @@ int main(void)
 			// Stay in closed-loop zero torque during spin-down. Do not lose
             // the live voltage vector, observer and current integrators.
             if (!MS.i_q_setpoint && !brake_flag && !ui8_KV_detect_flag &&
-                MS.hall_angle_detect_flag && !i32_fw_id && ui8_hyb_mode<2 &&
+                MS.hall_angle_detect_flag && ui8_hyb_mode<2 &&
                 ui16_ticks_since_hall>1000 && READ_BIT(TIM1->BDTR,TIM_BDTR_MOE)) {
                 CLEAR_BIT(TIM1->BDTR,TIM_BDTR_MOE);
                 q31_t_Battery_Current_accumulated=0;
@@ -1627,7 +1630,7 @@ int main(void)
                 speed_PLL(0,0,0);
                 PI_iq.integral_part=PI_iq.out=0;
                 MS.u_q=MS.u_d=0;
-                i32_fw_id16=i32_fw_id=i32_u_demand16=0;
+                i32_u_demand16=0; hall_overspeed=0;
                 ui8_oc_count = 0;
 				// Before releasing MOE, seed the rotor from the actual Hall sector.
 				// Never wait inside the start path. One FOC tick is 63.375 us.
@@ -2514,7 +2517,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 				//PWM off: nothing stale at the next switch-on (field weakening, current controllers). PI_control() resets
 				//itself only when it runs, and it doesn't run while the PWM is off: after coasting off at full speed the
 				//next start (throttle or hall autodetect) put the old full speed voltage on a stopped motor -> overcurrent
-				i32_fw_id16 = 0; i32_fw_id = 0; i32_u_demand16 = 0;
+				i32_u_demand16 = 0;
 				PI_iq.integral_part = 0; PI_iq.out = 0;
 				PI_id.integral_part = 0; PI_id.out = 0;
 				//zero voltage vector: the compare registers below are written every cycle, they kept the last pattern
@@ -2558,7 +2561,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
 
 		//TIM2 is 16 bit at 496 kHz and wraps after 132 ms: after a long pause CCR1 holds a nonsense (wrapped) interval
-		if(ui16_ticks_since_hall > 1000) ui16_timertics = 65535;
+		hall_speed_guard(TIM2->CCR1);
+        if(ui16_ticks_since_hall > 1000) ui16_timertics = 65535;
 		else if(TIM2->CCR1>20)ui16_timertics = TIM2->CCR1; //debounce hall signals
 		ui16_ticks_since_hall = 0;
 		if(ui8_hall_edges < 255) ui8_hall_edges++;
@@ -3153,7 +3157,10 @@ detect_end:
     }
 
     static void learn_save(void) {
+        // Commit measured PI only after the complete Hall and KV sequence.
         HAL_FLASH_Unlock();
+        if (!RS.cur_gain_p && !RS.cur_gain_i)
+            pid_current_tune(i32_pid_r_mohm,i32_pid_l_uh,adcData[0]*CAL_V);
 
 		if (i8_direction_fwd == 1) {
 			EE_WriteVariable(EEPROM_POS_HALL_ORDER, 1);
@@ -3339,7 +3346,7 @@ detect_end:
 	//   gain_p = 1024 * CAL_I/1000 * 3511/Vbat * L / (2 * 17 / f_FOC),  f_FOC = 32 MHz / _T
 	//   gain_i = gain_p * R / L / f_FOC
 	// The fixed config.h gains (500 / 20) are this rule for one motor (150 mOhm, 250 uH): others overshot or were slow.
-	// Stored in the settings (cur_gain_p / cur_gain_i) and the EEPROM, in use at once.
+	// Explicit settings take priority over learned EEPROM gains.
 	void current_gains_apply(void) {
 		int32_t p = RS.cur_gain_p, i = RS.cur_gain_i;
 		if (p < 1 || i < 1) { p = i16_learned_gain_p; i = i16_learned_gain_i; }   //0 in the settings: the learned ones
@@ -3351,37 +3358,28 @@ detect_end:
 		__enable_irq();
 	}
 
-	// Positive inputs validated by pid_measure_rl. Only the low 15 bits
-	// are needed before clipping. Long division saturates at 32767,
-	// above both gain limits, without linking the 64-bit division library.
-	static uint32_t gain_ratio(uint64_t n, uint64_t den) {
-		uint32_t q = 0;
-		den <<= 14;
-		for (unsigned bit = 16384; bit; bit >>= 1, den >>= 1) {
-			if (n >= den) { n -= den; q |= bit; }
-		}
-		return q;
-	}
-
 	void pid_current_tune(int32_t i32_r_mohm, int32_t i32_l_uh, int32_t i32_vbat_mv) {
 		// Gains persist across charging. Size them for the highest bus
 		// voltage, where the plant gain is largest. Keep actual voltage
 		// for the resistance, inductance and flux measurements.
 		if (RS.battery_voltage_max > i32_vbat_mv) i32_vbat_mv = RS.battery_voltage_max;
-		uint32_t p = gain_ratio(1024ULL * (CAL_I >> 8) * 3511 * 32 * i32_l_uh, (uint64_t)i32_vbat_mv * 34 * _T);
+		// Board scale is a compile-time constant. L <= 10431 uH, R < 65535 mOhm.
+        enum { scale = 1024ULL * (CAL_I >> 8) * 3511 * 32 / (34 * _T) };
+        _Static_assert(scale > 0 && scale <= 400000, "unsupported current scale");
+        uint32_t p = (scale * (uint32_t)i32_l_uh) / (uint32_t)i32_vbat_mv;
 		if (p < 20) p = 20;
 		if (p > 20000) p = 20000;
-		uint32_t i = gain_ratio((uint64_t)p * i32_r_mohm * _T, (uint64_t)i32_l_uh * 32000);
+		// Divide before multiplying. The truncation is less than one gain count.
+        uint32_t ratio = p * (uint32_t)i32_r_mohm / (uint32_t)i32_l_uh;
+        uint32_t i = ratio > 100000 ? 2000 : ratio * _T / 32000;
 		if (i < 1) i = 1;
 		if (i > 2000) i = 2000;
-		RS.cur_gain_p = i16_learned_gain_p = (int16_t)p;
-		RS.cur_gain_i = i16_learned_gain_i = (int16_t)i;
-		settings_seal();                             //the display imports this block after the detect
+		i16_learned_gain_p = (int16_t)p;
+		i16_learned_gain_i = (int16_t)i;
+		// Keep zero override slots so later learning can update EEPROM.
 		current_gains_apply();
-		HAL_FLASH_Unlock();
-		EE_WriteVariable(EEPROM_CUR_KP, (int16_t) RS.cur_gain_p);
-		EE_WriteVariable(EEPROM_CUR_KI, (int16_t) RS.cur_gain_i);
-		HAL_FLASH_Lock();
+		EE_WriteVariable(EEPROM_CUR_KP, i16_learned_gain_p);
+		EE_WriteVariable(EEPROM_CUR_KI, i16_learned_gain_i);
 	}
 
 	// steps 1 and 2 (resistance, inductance) at a fixed angle: the sensorless motor detect and the hall autodetect.
@@ -3439,7 +3437,7 @@ detect_end:
 		i32_pid_l_uh = (int32_t) ((x * 1000UL) / 6283UL);                    // X / (2 pi 1 kHz)
 		ui8_pid_progress = 50;
 		if (i32_pid_r_mohm < 1 || i32_pid_l_uh < 1) return 1;
-		// This fixed PI bench build preserves 107/6 through identification.
+		// Use existing gains until the complete sequence succeeds.
 		return 0;
 	fail:
 		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
@@ -3499,7 +3497,7 @@ detect_end:
 		RS.obs_resistance = i32_pid_obs_r;           //the observer reads RS: in use at once
 		RS.obs_inductance = i32_pid_obs_l;
 		RS.obs_flux_linkage = i32_pid_obs_flux;
-		settings_seal();                             //the display imports this block after the detect
+		// Keep zero override slots so later learning can update EEPROM.
 		HAL_FLASH_Unlock();
 		EE_WriteVariable(EEPROM_OBS_L, (int16_t) i32_pid_obs_l);
 		EE_WriteVariable(EEPROM_OBS_R, (int16_t) i32_pid_obs_r);
@@ -3650,34 +3648,8 @@ detect_end:
 			if(i32_iq_setpoint < -i32_iq_limit){ i32_iq_setpoint = -i32_iq_limit; ui8_BC_limit_flag=1; }
 		}
 
-		// Field weakening (idea from VESC: negative Id above a duty cycle threshold, ramped, limited). Here it is closed
-		// loop: the voltage the two current controllers ask for (before the voltage limit) is kept at fw_voltage_pct of
-		// the maximum. Asking for more -> more negative Id (lower back-EMF), asking for less -> Id back to 0, both at
-		// most fw_current_max per fw_ramp_ms. So only as much weakening as the current control needs, whatever the
-		// load, while motoring and while braking (above the base speed the regen current stays controlled because
-		// the weakening stays as long as the back-EMF needs it). VESC maps the duty cycle to an Id open loop.
-		// Limits: Id >= -fw_current_max; Id and Iq together within ph_current_max (Iq is reduced, the phase current
-		// does not grow); while motoring the battery current may not exceed fw_battery_current_max because of the
-		// weakening: above it the weakening goes back (the speed drops until the battery current fits). Clamping Iq
-		// instead switched the limit on and off with the weakening and chattered in the simulation.
-		// Off (Id 0) during the hall autodetect, sensorless start up and whenever another Id setpoint is active.
-		if (i32_fw_step16 && MS.i_d_setpoint == 0 && MS.hall_angle_detect_flag && !ui8_KV_detect_flag
-#ifdef SENSORLESS
-				&& ui8_sensorless_running
-#endif
-				) {
-			int32_t i32_e = (i32_u_demand16 >> 4) - i32_fw_u_start; //>0: voltage nearly used up
-			if (i32_e > 100) i32_e = 100;                              //full ramp speed at 5 % of _U_MAX off
-			if (i32_e < -100) i32_e = -100;
-			//battery current (mA, motoring > 0 in both directions; MS.Battery_Current carries the direction sign)
-			if (!brake_flag && (q31_t_Battery_Current_accumulated >> 8) > (RS.fw_battery_current_max ? RS.fw_battery_current_max : MP.battery_current_max)) i32_e = -100;
-			i32_fw_id16 -= (i32_fw_step16 * i32_e) / 100;
-			if (i32_fw_id16 > 0) i32_fw_id16 = 0;
-			if (i32_fw_id16 < -(RS.fw_current_max << 16)) i32_fw_id16 = -(RS.fw_current_max << 16);
-		}
-		else i32_fw_id16 = 0;
-		i32_fw_id = i32_fw_id16 >> 16;
-		// Reserve current for measured Id even when FW is disabled. A zero
+		// Bench firmware never requests weakening current.
+        // Reserve current for measured Id even when FW is disabled. A zero
 		// Id target does not imply zero Id above the voltage ceiling.
 		if (MS.hall_angle_detect_flag &&
 				!(ui8_pid_state >= 1 && ui8_pid_state <= 3)) {
@@ -3688,7 +3660,7 @@ detect_end:
 #ifdef HYBRID
 			d = MS.i_d < 0 ? -MS.i_d : MS.i_d;
 #endif
-			if (d < -i32_fw_id) d = -i32_fw_id;
+
 			int32_t limit = r;
 			if (!brake_flag) {
 #ifdef HYBRID
@@ -3728,7 +3700,7 @@ detect_end:
                         }
                     }
                     int32_t left = (int32_t)ceiling - rpm;
-					if (left <= 0) limit = 0;
+					if (left <= 0 || hall_overspeed) limit = 0;
 					else if (left * 8 < (int32_t)ceiling)
 						limit = limit * (left * 8) / (int32_t)ceiling;
 				}
@@ -3741,7 +3713,12 @@ detect_end:
 			if (i32_iq_setpoint < -limit) i32_iq_setpoint = -limit;
 		}
 
-		//control iq
+		// Do not store a full throttle ramp behind a speed, battery or vector clamp.
+        // Preserve the fractional part when there is no clipping.
+        if ((i32_iq_ramped16 >> 16) != i32_iq_setpoint)
+            i32_iq_ramped16 = i32_iq_setpoint * 65536;
+
+        //control iq
 		PI_iq.recent_value = MS.i_q;
 		PI_iq.setpoint = i32_iq_setpoint;
 
@@ -3749,7 +3726,7 @@ detect_end:
 
 		//Control id
 		PI_id.recent_value = MS.i_d;
-		PI_id.setpoint = MS.i_d_setpoint + i32_fw_id;
+		PI_id.setpoint = MS.i_d_setpoint;
 		q31_u_d_temp = -PI_control(&PI_id); //control direct current to zero (or the field weakening current)
 
 		// complex vector current controller: the rotating frame couples the axes (u_d sees -w*L*i_q, u_q +w*L*i_d). With

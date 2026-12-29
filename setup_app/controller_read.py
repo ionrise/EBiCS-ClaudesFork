@@ -20,6 +20,10 @@ def unpack(block, base, cal, sensorless):
             and v["reverse"] in (-1,1) and 0<=v["obs_gamma"]<=30):
         raise ValueError("Invalid controller limits")
     s = base.copy()
+    p, i = struct.unpack_from("<ii", block, 188)
+    s["manual_current_pi"] = bool(p and i and not sensorless and s.get("display") == "IONRISE")
+    if s["manual_current_pi"]:
+        s.update(p_iq=str(p), p_id=str(p), i_iq=str(i), i_id=str(i))
     for key in ("throttle","torque_sensor","torque_on_ad1","dirdet","speed_from_wire","temp_from_wire"):
         s[{"speed_from_wire":"speed_on_wire","temp_from_wire":"temp_on_wire"}.get(key,key)] = flags[key]
     s.update(sensorless=sensorless, legal_mode=flags["legal"], linear_regen=flags["adc_brake"],
