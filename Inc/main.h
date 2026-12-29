@@ -1,3 +1,4 @@
+#include "lishui_target.h"
 /**
   ******************************************************************************
   * @file           : main.h
@@ -206,7 +207,11 @@ void kingmeter_update(void);
 void No2_update(void);
 
 extern uint16_t switchtime[3];
+#ifdef ION_HALL_BOARD
+extern volatile uint32_t ui32_tim1_counter;
+#else
 extern uint32_t ui32_tim1_counter;
+#endif
 extern uint32_t uint32_PAS_counter;
 extern uint8_t throttle_is_set(void);
 extern uint8_t brake_is_set(void);

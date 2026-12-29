@@ -1,3 +1,7 @@
+#include "lishui_target.h"
+#ifdef ION_HALL_BOARD
+#include "ionrise_hall_main.inc"
+#else
 
 /**
  ******************************************************************************
@@ -454,8 +458,35 @@ static uint8_t ui8_hyb_edges = 0, ui8_hyb_div = 0, ui8_hyb_slot = 0;
 
 extern volatile int32_t i32_pid_r_mohm, i32_pid_l_uh;
 
+// Second-order angle tracker. Predict the next angle before filtering
+// the phase error, so a constant rotation has no steady filter delay.
+// All position arithmetic wraps in uint32. Speed is bounded to 1/16 turn/tick.
+static int32_t hyb_rate;
+static q31_t hyb_phase;
+static q31_t hybrid_track(q31_t raw) {
+	uint32_t pred = (uint32_t)hyb_phase + (uint32_t)hyb_rate;
+	int32_t err = (int32_t)((uint32_t)raw - pred);
+	hyb_rate += err >> 11;
+	if (hyb_rate > 268435456) hyb_rate = 268435456;
+	if (hyb_rate < -268435456) hyb_rate = -268435456;
+	hyb_phase = (q31_t)(pred + (uint32_t)(err >> 5));
+	return hyb_phase;
+}
+
 static q31_t hybrid_angle(q31_t q31_h, uint8_t ui8_moe) {
-	q31_t o = (q31_t)((uint32_t)q31_hyb_obs + (uint32_t)q31_hyb_off);
+	q31_t raw = q31_hyb_obs;
+	q31_t tracked = hybrid_track(raw);
+	int32_t residual = (int32_t)((uint32_t)raw - (uint32_t)tracked);
+	// Reacquire only when the observer has zero authority. Require a fresh
+	// agreement interval after reseeding, including after a coasting pause.
+	if (!ui16_hyb_w && ui8_hyb_mode == 0 &&
+			(residual > HYB_DISAGREE || residual < -HYB_DISAGREE)) {
+		hyb_phase = tracked = raw;
+		hyb_rate = i32_hyb_dth > 268435456 ? 268435456 :
+			(i32_hyb_dth < -268435456 ? -268435456 : i32_hyb_dth);
+		ui16_hyb_agree = 0;
+	}
+	q31_t o = (q31_t)((uint32_t)tracked + (uint32_t)q31_hyb_off);
 	int32_t d = (int32_t) ((uint32_t) o - (uint32_t) q31_h);
 	uint32_t ad = d < 0 ? 0u - (uint32_t)d : (uint32_t)d;
 	uint8_t st = GPIOA->IDR & 7;
@@ -507,7 +538,7 @@ static q31_t hybrid_angle(q31_t q31_h, uint8_t ui8_moe) {
 	}
 	switch (ui8_hyb_mode) {
 	case 0:
-		ui16_hyb_agree = (s > HYB_ON && !ui16_hyb_invalid && ad < HYB_AGREE) ? ui16_hyb_agree + 1 : 0;
+		ui16_hyb_agree = (s > HYB_ON && !ui16_hyb_invalid && ad < HYB_AGREE && residual < HYB_AGREE && residual > -HYB_AGREE) ? ui16_hyb_agree + 1 : 0;
 		if (ui16_hyb_agree >= 512) { ui8_hyb_mode = 1; ui16_hyb_bad = 0; if (ui8_hyb_sw < 255) ui8_hyb_sw++; }
 		break;
 	case 1:
@@ -580,7 +611,9 @@ static void hybrid_slow(void) {
 		}
 		return;
 	}
-	if (ui8_hyb_mode >= 2 || dth < HYB_LEARN || ui8_overflow_flag || !MS.hall_angle_detect_flag) return;
+	// Near voltage saturation, Id can be large despite a zero target.
+	// Uq-R*Iq alone no longer measures magnet flux there.
+	if (MS.u_abs >= 1900 || ui8_hyb_mode >= 2 || dth < HYB_LEARN || ui8_overflow_flag || !MS.hall_angle_detect_flag) return;
 	int32_t uq = MS.u_q, iq = MS.i_q;
 	if (uq < 0) { uq = -uq; iq = -iq; }
 	//back-EMF (phase peak, mV) = u_q * Vbat / 3511 - R i_q, flux = back-EMF / w
@@ -1547,6 +1580,8 @@ int main(void)
 				if (ui8_hyb_mode == 1) ui8_hyb_mode = 0;
 				ui16_hyb_w = ui16_hyb_agree = 0;
 				i32_hyb_dth = 0;
+				hyb_rate = 0;
+				hyb_phase = q31_hyb_obs_old = q31_hyb_obs;
 				i32_dtheta = 0;
 				extern q31_t q31_i_q_fil, q31_i_d_fil;
 				q31_i_q_fil = q31_i_d_fil = 0;
@@ -3574,6 +3609,16 @@ detect_end:
 		return r;
 	}
 
+#ifdef HYBRID
+	static void pi_track_voltage(PI_control_t *pi, int32_t applied) {
+		int32_t target = applied * (1L << pi->shift);
+		int32_t lim = (int32_t)pi->limit_i << pi->shift;
+		int32_t x = pi->integral_part + target - pi->out;
+		pi->integral_part = x > lim ? lim : (x < -lim ? -lim : x);
+		pi->out = target;
+	}
+#endif
+
 	void runPIcontrol(){
 
 		// battery current from the active power P ~ u_q*i_q - u_d*i_d (firmware frame).
@@ -3653,13 +3698,54 @@ detect_end:
 		}
 		else i32_fw_id16 = 0;
 		i32_fw_id = i32_fw_id16 >> 16;
-		if (i32_fw_id) {
-			// Iq limit on the phase current circle: Iq^2 + Id^2 <= ph_current_max^2 (integer square root)
-			int32_t i32_r2 = RS.ph_current_max * RS.ph_current_max - i32_fw_id * i32_fw_id;
-			int32_t i32_iq_max = 0;
-			if (i32_r2 > 0) i32_iq_max = (int32_t)isqrt32((uint32_t)i32_r2);
-			if (i32_iq_setpoint > i32_iq_max) i32_iq_setpoint = i32_iq_max;
-			if (i32_iq_setpoint < -i32_iq_max) i32_iq_setpoint = -i32_iq_max;
+		// Reserve current for measured Id even when FW is disabled. A zero
+		// Id target does not imply zero Id above the voltage ceiling.
+		if (MS.hall_angle_detect_flag && !ui8_KV_detect_flag &&
+				!(ui8_pid_state >= 1 && ui8_pid_state <= 3)) {
+			int32_t r = RS.ph_current_max;
+			int32_t d = 0;
+#ifdef HYBRID
+			d = MS.i_d < 0 ? -MS.i_d : MS.i_d;
+#endif
+			if (d < -i32_fw_id) d = -i32_fw_id;
+			int32_t limit = r;
+			if (!brake_flag) {
+#ifdef HYBRID
+				// Leave voltage headroom. Taper drive continuously over
+				// 94..99% duty (FW gets room to reach its target first).
+				int32_t head = 1980 - (i32_u_demand16 >> 4);
+				if (head < 100) {
+					int32_t cap = head > 0 ? r * head / 100 : 0;
+					if (cap < limit) limit = cap;
+				}
+#endif
+				// Electrical rpm. Use absolute speed for either motor direction.
+				if (i32_fw_step16 && RS.fw_erpm) {
+					// The 16 ms filter lags on acceleration. Use the faster
+					// tracker only after the observer has taken over.
+					int32_t rate = i32_dtheta >> 8;
+					if (rate < 0) rate = -rate;
+#ifdef HYBRID
+					if (ui16_hyb_w == 256) {
+						int32_t fast = hyb_rate >> 8;
+						if (fast < 0) fast = -fast;
+						if (fast > rate) rate = fast;
+					}
+#endif
+					// 1024 instead of 1063 counts/Hz gives 3.7% coast margin.
+					int32_t rpm = (rate * 60) >> 10;
+					int32_t left = (int32_t)RS.fw_erpm - rpm;
+					if (left <= 0) limit = 0;
+					else if (left * 8 < (int32_t)RS.fw_erpm)
+						limit = limit * (left * 8) / (int32_t)RS.fw_erpm;
+				}
+			}
+			int32_t room = r*r - d*d;
+			if (room <= 0) limit = 0;
+			else if (limit*limit > room && i32_iq_setpoint*i32_iq_setpoint > room)
+				limit = (int32_t)isqrt32(room);
+			if (i32_iq_setpoint > limit) i32_iq_setpoint = limit;
+			if (i32_iq_setpoint < -limit) i32_iq_setpoint = -limit;
 		}
 
 		//control iq
@@ -3701,6 +3787,15 @@ detect_end:
 		if (MS.u_abs > _U_MAX){
 			MS.u_q = (q31_u_q_temp*_U_MAX)/MS.u_abs; //division!
 			MS.u_d = (q31_u_d_temp*_U_MAX)/MS.u_abs; //division!
+#ifdef HYBRID
+			// Feed back the vector actually applied, including the inverted
+			// d-axis sign. PI_control alone only sees the per-axis limits.
+			if (MS.hall_angle_detect_flag && !MS.KV_detect_flag &&
+					!(ui8_pid_state >= 1 && ui8_pid_state <= 3)) {
+				pi_track_voltage(&PI_iq, MS.u_q);
+				pi_track_voltage(&PI_id, -MS.u_d);
+			}
+#endif
 			MS.u_abs = _U_MAX;
 		}
 		else{
@@ -3935,3 +4030,5 @@ void Set_Hall_Angle60(void){
 	 */
 
 	/************************ (C) COPYRIGHT STMicroelectronics *****END OF FILE****/
+
+#endif

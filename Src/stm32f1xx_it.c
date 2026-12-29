@@ -1,3 +1,4 @@
+#include "lishui_target.h"
 /**
   ******************************************************************************
   * @file    stm32f1xx_it.c
@@ -73,6 +74,9 @@ void NMI_Handler(void)
 */
 void HardFault_Handler(void)
 {
+#ifdef ION_HALL_BOARD
+  CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+#endif
   /* USER CODE BEGIN HardFault_IRQn 0 */
 
   /* USER CODE END HardFault_IRQn 0 */
@@ -281,8 +285,15 @@ void ADC1_2_IRQHandler(void)
   /* USER CODE BEGIN ADC1_2_IRQn 0 */
 
   /* USER CODE END ADC1_2_IRQn 0 */
+#ifdef ION_HALL_BOARD
+  if (ADC1->SR & ADC_SR_JEOC) {
+    ADC1->SR = ~(ADC_SR_JSTRT | ADC_SR_JEOC);
+    HAL_ADCEx_InjectedConvCpltCallback(&hadc1);
+  }
+#else
   HAL_ADC_IRQHandler(&hadc1);
   HAL_ADC_IRQHandler(&hadc2);
+#endif
   /* USER CODE BEGIN ADC1_2_IRQn 1 */
   //HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_2);
   /* USER CODE END ADC1_2_IRQn 1 */

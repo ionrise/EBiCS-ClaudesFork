@@ -9,6 +9,76 @@ import ion_lab as lab
 
 
 class LabTests(unittest.TestCase):
+    def test_fw_speed_block(self):
+        import controller_read
+        core = lab.core
+        s = core.default_settings()
+        s.update(fw_erpm=15000,fw_current_a=5)
+        block = core.settings_block(s)
+        self.assertEqual(len(block),256)
+        self.assertEqual(struct.unpack_from("<III",block,188),(0,0,15000))
+        self.assertEqual(controller_read.unpack(block,s,38,False)["fw_erpm"],15000)
+        self.assertTrue(core.check_settings(dict(s,fw_erpm=60001)))
+
+    def test_fw_speed_and_vector(self):
+        def command(hz,fw=200,d=0,voltage=0):
+            x = lab.ms.Firmware(737,18000,fw_current_max=fw)
+            x.guard,x.fw_erpm,x.dth = True,15000,round(hz*lab.ms.TS*2**32)
+            x.i_d,x.i_q_setpoint,x.u_demand16 = d,737,voltage*16
+            x.runPIcontrol()
+            return x.pi_iq.setpoint
+        for sign in (-1,1):
+            self.assertEqual(command(sign*250),0)
+            self.assertTrue(0 < command(sign*235) < 737)
+            self.assertEqual(command(sign*250,0),737)
+            self.assertEqual(command(100,0,sign*750),0)
+            self.assertLessEqual(command(100,0,sign*600)**2+600**2,737**2)
+        self.assertEqual(command(200,0,0,1980),0)
+
+    def test_free_wheel_speed_limit(self):
+        for rpm in (6000,15000,18000):
+            rows,_,trip = lab.run376(True,fw_settings=dict(fw_current_max=132,fw_erpm=rpm))
+            self.assertIsNone(trip)
+            self.assertLessEqual(max(x["Hz"]*60 for x in rows),rpm)
+            self.assertGreater(rows[-1]["Hz"]*60,.9*rpm)
+
+    def test_last_trip(self):
+        self.assertAlmostEqual(lab.scope376()[1],375.73,places=1)
+        for free in (False,True):
+            old,_,trip = lab.run376(free,False)
+            self.assertIsNotNone(trip)
+            self.assertAlmostEqual(old[-1]["Hz"],376,delta=3)
+            new,_,trip = lab.run376(free,True)
+            self.assertIsNone(trip)
+            self.assertLess(max(x["ADC"] for x in new),41.99)
+            if free:
+                self.assertLess(max(x["vector"] for x in new),28)
+                self.assertLess(new[-1]["Hz"],310)
+            else:
+                self.assertAlmostEqual(new[-1]["Hz"],376)
+                self.assertEqual(new[-1]["command"],0)
+                # Reproduce the physical limit. No OC is insufficient for acceptance.
+                self.assertGreater(new[-1]["vector"],28)
+
+    def test_scope_ripple(self):
+        self.assertEqual(len(lab.trip_ripple()),456)
+        old,_,trip = lab.simulate(lab.TRIP107,28,18,replay=True,legacy=True)
+        self.assertIsNotNone(trip)
+        self.assertGreater(max(x['ADC'] for x in old),41.99)
+        for bus in (33.8,36.4):
+            new,g,trip = lab.simulate(dict(lab.TRIP107,V=bus),28,18,replay=True)
+            self.assertEqual(g,(107,6))
+            self.assertIsNone(trip)
+            self.assertEqual(len(new),456)
+            self.assertLess(max(x['phase'] for x in new),30)
+
+    def test_tracker_wrap(self):
+        for rate in (-83000000,83000000):
+            t = lab.AngleTracker(0,rate)
+            for i in range(1,201):
+                raw = lab.ms.wrap32(rate*i)
+                self.assertEqual(t.update(raw),raw)
+
     def test_trace(self):
         rows = lab.read_csv(Path(__file__).with_name("trip1.csv"),8,38)
         self.assertEqual(len(rows),256)

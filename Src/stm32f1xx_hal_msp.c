@@ -1,3 +1,4 @@
+#include "lishui_target.h"
 /**
   ******************************************************************************
   * File Name          : stm32f1xx_hal_msp.c
@@ -128,7 +129,11 @@ void HAL_ADC_MspInit(ADC_HandleTypeDef* hadc)
     hdma_adc1.Init.MemInc = DMA_MINC_ENABLE;
     hdma_adc1.Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
     hdma_adc1.Init.MemDataAlignment = DMA_MDATAALIGN_HALFWORD;
+#ifdef ION_HALL_BOARD
+    hdma_adc1.Init.Mode = DMA_NORMAL;
+#else
     hdma_adc1.Init.Mode = DMA_CIRCULAR;//DMA_NORMAL;DMA_CIRCULAR
+#endif
     hdma_adc1.Init.Priority = DMA_PRIORITY_MEDIUM;
     if (HAL_DMA_Init(&hdma_adc1) != HAL_OK)
     {

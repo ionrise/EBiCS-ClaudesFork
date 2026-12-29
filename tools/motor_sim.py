@@ -220,6 +220,20 @@ class Firmware:
             if sp < -lim:
                 sp, self.bc_flag = -lim, 1
         sp = self.field_weakening(sp)
+        if getattr(self, "guard", False):
+            r = self.ph_current_max
+            d = max(abs(self.i_d), -self.fw_id)
+            limit = r
+            if not self.brake:
+                head = 1980 - (self.u_demand16 >> 4)
+                limit = min(limit, max(0, r*head//100))
+                cap = getattr(self, "fw_erpm", 0)
+                if self.fw_step16 and cap:
+                    rate = max(abs(self.dth >> 8),abs(getattr(self,"tracker_rate",0) >> 8))
+                    rpm = (rate*60) >> 10
+                    limit = limit*max(0,min(cap,8*(cap-rpm)))//cap
+            limit = min(limit, math.isqrt(max(0, r*r-d*d)))
+            sp = max(-limit,min(limit,sp))
         self.pi_iq.recent = self.i_q
         self.pi_iq.setpoint = sp
         self._pi_and_limit()
@@ -263,6 +277,12 @@ class Firmware:
         if self.u_abs > U_MAX:
             self.u_q = cdiv(w32(uq * U_MAX, "u_q*_U_MAX"), self.u_abs)
             self.u_d = cdiv(w32(ud * U_MAX, "u_d*_U_MAX"), self.u_abs)
+            if getattr(self,"vector_aw",False):
+                for pi,applied in ((self.pi_iq,self.u_q),(self.pi_id,-self.u_d)):
+                    target = applied << pi.shift
+                    lim = pi.li << pi.shift
+                    pi.integral = max(-lim,min(lim,pi.integral + target - pi.out))
+                    pi.out = target
             self.u_abs = U_MAX
         else:
             self.u_q, self.u_d = uq, ud

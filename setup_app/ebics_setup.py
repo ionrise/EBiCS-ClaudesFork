@@ -296,6 +296,70 @@ class App(tk.Tk):
         self.show_chooser()
         self.protocol("WM_DELETE_WINDOW", self._close)
 
+        # Bind only the main window. Dialogs and combo popups own their keys.
+        self._enter_pending = None
+        for key in ("Return", "KP_Enter"):
+            self.bind(f"<KeyPress-{key}>", self._enter_down, add="+")
+            self.bind(f"<KeyRelease-{key}>", self._enter_up, add="+")
+        self.bind("<FocusOut>", self._cancel_enter, add="+")
+
+    def _cancel_enter(self, event):
+        self._enter_pending = None
+
+    def _enter_target(self, event):
+        if event.state & 0x2000d or isinstance(event.widget, (tk.Text, tk.Button)):
+            return None
+        if self.grab_current() or self.detect_busy:
+            return None
+        page = self.chooser if self.chooser is not None else self.pages.get(self.current)
+        if page is None or not page.winfo_ismapped():
+            return None
+        next_btn = getattr(page, "next_btn", None)
+        if next_btn and next_btn.winfo_ismapped() and next_btn.instate(["!disabled"]):
+            return next_btn
+        pending = [page]
+        while pending:
+            w = pending.pop()
+            if isinstance(w, tk.Toplevel) or not w.winfo_ismapped():
+                continue
+            if isinstance(w, ttk.Button) and w.cget("style") == "Accent.TButton" and w.instate(["!disabled"]):
+                return w
+            pending.extend(w.winfo_children())
+        return None
+
+    def _enter_down(self, event):
+        if self._enter_pending is None:
+            button = self._enter_target(event)
+            # Remember even a disabled action until the key is released.
+            self._enter_pending = (button, button.cget("text") if button else None)
+        if self._enter_pending[0] is not None:
+            return "break"
+
+    def _enter_up(self, event):
+        pending, self._enter_pending = self._enter_pending, None
+        if not pending or pending[0] is None:
+            return
+        button, caption = pending
+        if button is not self._enter_target(event) or button.cget("text") != caption:
+            return "break"
+        wizard = self.pages.get("wizard")
+        installing = self.current in ("settings", "flash")
+        if wizard and button is wizard.next_btn:
+            step = wizard.steps[wizard.i]
+            installing = step == wizard.s_sensors or (step == wizard.s_gear and wizard.need_reinstall)
+        prompt = None
+        if installing:
+            prompt = "Build and install firmware? This writes to the controller and restarts it."
+        elif caption == "Start calibration":
+            prompt = "The motor can turn. Is the wheel secured off the ground and the throttle released?"
+        elif caption == "Unlock chip":
+            prompt = "Unlocking permanently erases the original firmware. Continue?"
+        if prompt and not messagebox.askyesno(caption, prompt, parent=self, default="no"):
+            return "break"
+        if button is self._enter_target(event) and button.cget("text") == caption:
+            button.invoke()
+        return "break"
+
     def _image(self, name):
         """PhotoImage from setup_app/, kept alive in a cache (Tk drops images without a reference)."""
         cache = self.__dict__.setdefault("_images", {})
@@ -554,7 +618,7 @@ class SettingsPage(Page):
             self.read_btn = ttk.Button(top, text="Read", command=self.read_controller)
             self.read_btn.pack(side="right")
             Tooltip(self.read_btn, "Read active settings and PI gains via ST-Link into a new local profile.")
-        ttk.Label(self, text="Hover over a setting for an explanation. Changes take effect after installing the firmware.",
+        ttk.Label(self, text="Select a group on the left. Hover over a setting for help. Save updates the local profile.",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
         row = ttk.Frame(self)
         row.pack(fill="x", pady=(0, 10))
@@ -664,40 +728,152 @@ class SettingsPage(Page):
         self.refresh_profile()
         self.build_tabs()
 
+    GROUPS = {
+        "lishui": {
+            "Basic": {
+                "Display & sound": "display melody_pct",
+                "Battery": "battery full_voltage_v voltage_min_v voltage_ramp_v",
+                "Wheel & speed": "wheel wheel_mm gear_ratio reverse speed_limit legal_mode",
+                "Drive current": "phase_current_a battery_current_a current_ramp_ms walk_current_a",
+                "Pedals & throttle": "pas_magnets torque_sensor throttle",
+                "Assist levels": "assist_1_pct assist_2_pct assist_3_pct assist_4_pct assist_5_pct individual_profile",
+            },
+            "Advanced": {
+                "Field weakening": "fw_current_a fw_erpm fw_battery_a fw_ramp_ms fw_voltage_pct",
+                "Regeneration": "regen_current_a regen_max_a linear_regen",
+                "Speed sensors": "speed_sensor_external pulses_per_rev speed_temp_input speed_on_wire temp_on_wire speed_temp_threshold",
+                "Temperature": "ntc_pullup_ohm motor_temp_derate motor_temp_max",
+                "Pedal sensors": "torque_on_ad1 ts_coef pas_timeout ramp_end dirdet frac_high frac_low",
+                "Throttle": "throttle_offset throttle_max speed_throttle",
+                "Current & speed PI": "p_iq i_iq p_id i_id p_speed i_speed speedfilter",
+                "Rotor tracking": "pll p_pll i_pll spdshft sixstep spec_angle",
+                "Motor observer": "inductance resistance flux_linkage gamma obs_angle_deg",
+                "PWM & sampling": "timer_period trigger_offset trigger_default disable_dyn_adc",
+                "ADC calibration": "cal_bat_v cal_v cal_i",
+            },
+        },
+        "kunteng": {
+            "Basic": {
+                "Controller & display": "controller display melody",
+                "Battery & motor": "cells motor_current_a direct_drive",
+                "Wheel & throttle": "wheel max_speed throttle_type ramp_s",
+                "Pedals": "pas_magnets pas_direction pas_max_cadence",
+                "Assist levels": "assist_1 assist_2 assist_3 assist_4 assist_5",
+            },
+            "Advanced": {
+                "Field weakening": "fw_angle_deg fw_battery_a fw_phase_a fw_ramp_dps fw_throttle_only",
+                "Regeneration": "regen_current_a over_voltage_protection",
+                "Motor & Halls": "motor_characteristic hall_learning rotor_offset_angle erps_interpolation",
+                "FOC & current": "foc_angle_adjust foc_delay_us foc_correction phase_current_factor_x10 phase_current_limit",
+            },
+        },
+    }
+
     def build_tabs(self):
-        for t in self.nb.tabs():
-            self.nametowidget(t).destroy()
+        old = self.nb.index("current") if self.nb.tabs() else 0
+        for tab in self.nb.tabs():
+            self.nametowidget(tab).destroy()
         self.vars = {}
-        for section, title in (("basic", "Basic"), ("advanced", "Advanced"), ("expert", "Expert (motor control)")):
-            outer = ttk.Frame(self.nb, style="Page.TFrame")
-            canvas = tk.Canvas(outer, bg=BG, highlightthickness=0)
-            sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-            frame = ttk.Frame(canvas, style="Page.TFrame", padding=12)
-            frame.bind("<Configure>", lambda e, c=canvas: c.configure(scrollregion=c.bbox("all")))
-            canvas.create_window((0, 0), window=frame, anchor="nw")
-            canvas.configure(yscrollcommand=sb.set)
-            canvas.pack(side="left", fill="both", expand=True)
-            sb.pack(side="right", fill="y")
-            canvas.bind("<Enter>", lambda e, c=canvas: c.bind_all("<MouseWheel>", lambda ev: c.yview_scroll(-int(ev.delta / 120), "units")))
-            canvas.bind("<Leave>", lambda e, c=canvas: c.unbind_all("<MouseWheel>"))
-            if section == "expert":
-                ttk.Label(frame, text="Only change these if you know what they do. Wrong values can damage the motor or controller.",
-                          foreground=WARN).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-            row = 1
-            for f in self.app.core.FIELDS:
-                if f[4] != section or f[0] == "sensorless":
-                    continue
-                lab = ttk.Label(frame, text=f[1])
-                lab.grid(row=row, column=0, sticky="w", pady=4, padx=(0, 14))
-                cell = ttk.Frame(frame, style="Page.TFrame")
-                cell.grid(row=row, column=1, sticky="w")
-                w, _ = field_widget(cell, self.app, f[0], self.vars)
-                w.pack(side="left")
-                ttk.Label(cell, text=f[5], style="Muted.TLabel").pack(side="left", padx=6)
-                Tooltip(lab, f[6]); Tooltip(w, f[6])
-                row += 1
-            self.nb.add(outer, text=title)
+        self.groups = {}
+        if not hasattr(self, "selected_group"):
+            self.selected_group = {}
+        style = ttk.Style(self)
+        style.configure("Groups.Treeview", rowheight=px(31), background="white", fieldbackground="white")
+        style.map("Groups.Treeview", background=[("selected", ACCENT)], foreground=[("selected", "white")])
+        for title, groups in self.GROUPS[self.app.kind].items():
+            self._build_section(title, groups)
+        self.nb.select(old)
         self.saved = self.snapshot()
+
+    def _build_section(self, title, groups):
+        outer = ttk.Frame(self.nb, style="Page.TFrame", padding=px(6))
+        self.nb.add(outer, text=title)
+        menu = ttk.Treeview(outer, style="Groups.Treeview", show="tree", selectmode="browse", height=1)
+        menu.column("#0", width=px(190), stretch=False)
+        menu.pack(side="left", fill="y")
+        scroll = ttk.Scrollbar(outer, command=menu.yview)
+        scroll.pack(side="left", fill="y")
+        menu.configure(yscrollcommand=scroll.set)
+        content = ttk.Frame(outer, style="Page.TFrame")
+        content.pack(side="left", fill="both", expand=True)
+        pages = {}
+        self.groups[title] = menu
+        for name, keys in groups.items():
+            menu.insert("", "end", iid=name, text=name)
+            pages[name] = self._group_page(content, name, keys.split())
+
+        def select(event=None):
+            if not menu.selection():
+                return
+            name = menu.selection()[0]
+            self.selected_group[title] = name
+            for page in pages.values():
+                page.pack_forget()
+            pages[name].pack(fill="both", expand=True)
+            menu.see(name)
+
+        current = self.selected_group.get(title, next(iter(groups)))
+        menu.selection_set(current)
+        menu.focus(current)
+        menu.bind("<<TreeviewSelect>>", select)
+        select()
+
+    def _group_page(self, parent, name, keys):
+        page = ttk.Frame(parent, style="Page.TFrame")
+        canvas = tk.Canvas(page, bg=BG, highlightthickness=0, width=1, height=1)
+        sb = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(fill="both", expand=True)
+        frame = ttk.Frame(canvas, style="Page.TFrame", padding=px(12))
+        window = canvas.create_window((0, 0), window=frame, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+        frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        frame.columnconfigure(1, weight=1)
+        ttk.Label(frame, text=name, style="H2.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        fields = [self.app.core.FIELD_BY_KEY[key] for key in keys]
+        row = 1
+        if any(f[4] == "expert" for f in fields):
+            ttk.Label(frame, text="Incorrect values can damage the motor or controller.", wraplength=px(390),
+                      foreground=WARN).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            row += 1
+        for f in fields:
+            lab = ttk.Label(frame, text=f[1], wraplength=px(175))
+            lab.grid(row=row, column=0, sticky="w", pady=6, padx=(0, 12))
+            cell = ttk.Frame(frame, style="Page.TFrame")
+            cell.grid(row=row, column=1, sticky="ew")
+            w, _ = field_widget(cell, self.app, f[0], self.vars)
+            ttk.Label(cell, text=f[5], style="Muted.TLabel").pack(side="right", padx=4)
+            w.pack(side="left", fill="x" if isinstance(w, ttk.Combobox) else "none", expand=isinstance(w, ttk.Combobox))
+            Tooltip(lab, f[6])
+            Tooltip(w, f[6])
+            row += 1
+        if "fw_erpm" in keys:
+            preview = ttk.Label(frame, style="Muted.TLabel")
+            preview.grid(row=row, column=0, columnspan=2, sticky="w", pady=8)
+            def update_limit(*args, label=preview, value=self.vars["fw_erpm"]):
+                try:
+                    rpm = int(value.get())
+                    if not 0 <= rpm <= 60000:
+                        raise ValueError
+                    msg = f"{rpm / 60:.1f} electrical Hz" if rpm else "Extra speed limit disabled"
+                except ValueError:
+                    msg = "Enter 0 to 60000 eRPM"
+                label.configure(text=msg)
+            self.vars["fw_erpm"].trace_add("write", update_limit)
+            update_limit()
+            ttk.Label(frame, wraplength=px(390), text="eRPM = rotor RPM × pole pairs. The limit reduces drive torque. It cannot brake an overspeeding wheel. A current of 0 A keeps field weakening off.").grid(row=row+1, column=0, columnspan=2, sticky="w")
+
+        def wheel(event):
+            canvas.yview_scroll(-int(event.delta / 120), "units")
+            return "break"
+
+        def bind_scroll(widget):
+            widget.bind("<MouseWheel>", wheel)
+            for child in widget.winfo_children():
+                bind_scroll(child)
+        bind_scroll(canvas)
+        return page
 
     def save(self):
         new = self.app.settings.copy()

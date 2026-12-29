@@ -1,3 +1,4 @@
+#include "lishui_target.h"
 /*
  * diag.c - fault log, extremes, stack use and a scope buffer (see Inc/diag.h).
  *
@@ -13,7 +14,11 @@
 __attribute__((used, section(".noinit"))) diag_log_t diag_log;
 __attribute__((used)) diag_max_t diag_max;
 __attribute__((used)) volatile uint16_t ui16_stack_used = 0;
+#ifdef ION_HALL_BOARD
+__attribute__((used,section(".noinit"))) int16_t i16_scope[SCOPE_N][4];
+#else
 __attribute__((used)) int16_t i16_scope[SCOPE_N][4];
+#endif
 __attribute__((used)) volatile uint8_t ui8_scope_cmd = 0;
 __attribute__((used)) volatile uint8_t ui8_scope_state = SCOPE_OFF;
 #if !defined(SENSORLESS) && !defined(NO_HYBRID)
@@ -23,7 +28,11 @@ __attribute__((used)) volatile uint8_t ui8_scope_state = SCOPE_OFF;
 #endif
 __attribute__((used)) volatile uint8_t ui8_scope_decim = SCOPE_DECIM;
 __attribute__((used)) volatile uint8_t ui8_scope_cause = 0;
+#ifdef ION_HALL_BOARD
+__attribute__((used,section(".noinit"))) volatile uint16_t ui16_scope_pos;
+#else
 __attribute__((used)) volatile uint16_t ui16_scope_pos = 0;
+#endif
 
 static uint16_t ui16_scope_post;          // samples still to take after the trigger
 static uint8_t ui8_scope_div;
@@ -47,7 +56,14 @@ void diag_init(uint8_t reset_cause)
 	diag_max.mv_min = 0xFFFFFFFFUL;
 	diag_max.motor_temp_max = -128;
 	diag_max.ctrl_temp_max = -128;
+#ifdef ION_HALL_BOARD
+	// Keep the unsynchronised ring and its write cursor through watchdog resets.
+	// Do not label it as a triggered trace with a fictitious trigger at index 64.
+	if (reset_cause == 1) ui8_scope_state = SCOPE_OFF;
+	else { ui16_scope_pos = 0; ui8_scope_state = SCOPE_ARMED; }
+#else
 	ui8_scope_state = SCOPE_ARMED;                             // the first fault of the ride is captured
+#endif
 }
 
 void diag_event(uint8_t code, int16_t value)

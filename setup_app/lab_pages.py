@@ -81,7 +81,7 @@ class Plot(tk.Canvas):
                             pts.extend((self.x(k),pts[-1]))
                         pts.extend((self.x(k),y(v)))
                 if len(pts)>=4:
-                    self.create_line(*pts,fill=PALETTE[c],width=1.6,dash=(5,4) if key.startswith("Auto ") else ())
+                    self.create_line(*pts,fill=PALETTE[c],width=1.6,dash=(5,4) if key.startswith(("Auto ", "After ")) else ())
                 elif pts:
                     self.create_oval(pts[0]-2,pts[1]-2,pts[0]+2,pts[1]+2,fill=PALETTE[c])
         for tick in range(6):
@@ -268,10 +268,17 @@ class SimPage(Base):
         bar = ttk.Frame(self)
         bar.pack(fill="x",pady=(2,6))
         self.buttons = []
-        for name,action in [("Compare PI",self.run),("PI2 example",self.example),("Angle +60°",self.jump),("95% Hz",self.headroom)]:
+        for name,action in [("Compare PI",self.run),("PI2 example",self.example),("Angle +60°",self.jump),("95% Hz",self.headroom),("Trip 107/6",self.trip107)]:
             b = ttk.Button(bar,text=name,command=action,style="TButton" if self.buttons else "Accent.TButton")
             b.pack(side="left",padx=(0,6))
             self.buttons.append(b)
+        cases = ttk.Frame(self)
+        cases.pack(fill="x",pady=(0,4))
+        ttk.Label(cases,text="36 V / 107/6 / 28 A / 18 A / FW off",foreground=MUTED).pack(side="left")
+        for label,mode in [("Free wheel","free"),("Forced 376 Hz","forced")]:
+            button = ttk.Button(cases,text=label,command=lambda m=mode:self.trip376(m))
+            button.pack(side="left",padx=5)
+            self.buttons.append(button)
         self.view = ttk.Combobox(bar,state="readonly",values=["Phase peaks","Iq / Id","Battery","Duty %"],width=14)
         self.view.pack(side="right")
         self.view.current(0)
@@ -281,7 +288,7 @@ class SimPage(Base):
         self.plot = Plot(self)
         self.plot.pack(fill="both",expand=True)
         ttk.Label(self,style="Muted.TLabel",wraplength=725,
-          text="Offline PI model • Fixed speed, ideal angle with optional step at 0 ms. No Hall switching or wheel mechanics. PI2 motor values are estimates. No changes are sent to the controller.").pack(anchor="w",pady=(5,0))
+          text="Compare PI uses ideal angle. Trip 107/6 replays estimated ripple. The two 36 V presets use observer feedback with estimated inertia or a speed ramp fitted to scope data.").pack(anchor="w",pady=(5,0))
 
     def on_show(self):
         s = self.app.settings
@@ -313,7 +320,17 @@ class SimPage(Base):
     def headroom(self):
         self.run(use_margin=True)
 
-    def run(self,use_margin=False):
+    def trip107(self):
+        for k,val in lab.TRIP107.items():
+            self.vars[k].set(str(val))
+        self.run(replay=True)
+
+    def trip376(self,mode):
+        for k,val in lab.TRIP376.items():
+            self.vars[k].set(str(val))
+        self.run(scenario=mode)
+
+    def run(self,use_margin=False,replay=False,scenario=None):
         profile = self.profile
         try:
             if lab.core.cal_i_ma(profile[4]) != lab.ms.CAL_I:
@@ -334,17 +351,29 @@ class SimPage(Base):
         except ValueError as exc:
             self.note.configure(text=str(exc),foreground=RED)
             return
+        names = ["Before","After"] if replay or scenario else ["Manual","Auto"]
         def job():
+            if scenario:
+                return [lab.run376(free=scenario=="free",guard=g) for g in (False,True)]
+            if replay:
+                return [lab.simulate(v,float(profile[1]),float(profile[2]),replay=True,legacy=old)
+                        for old in (True,False)]
             return [lab.simulate(v,float(profile[1]),float(profile[2]),auto,profile[5]) for auto in (False,True)]
         def done(pair):
             if profile != self.profile:
                 self.run()
                 return
             desc = []
-            for name,(rows,gains,trip) in zip(["Manual","Auto"],pair):
+            for name,(rows,gains,trip) in zip(names,pair):
                 peak = max(x["phase"] for x in rows)
+                if scenario:
+                    vector = max(x["vector"] for x in rows)
+                    hz = rows[-1]["Hz"]
+                    status = "TRIP" if trip is not None else ("OVER 28 A" if vector>28.01 else "within limit")
+                    desc.append(f"{name}   {hz:.1f} Hz end   /   {peak:.2f} A phase peak   /   {vector:.2f} A vector   /   {status}")
+                    continue
                 if trip is not None and trip<0:
-                    status = f"TRIP before step ({trip+35:.3f} ms after start)"
+                    status = "TRIP before replay" if replay else f"TRIP before step ({trip+35:.3f} ms after start)"
                 elif trip is not None:
                     status = f"TRIP {trip:.3f} ms"
                 else:
@@ -354,15 +383,22 @@ class SimPage(Base):
             bus = max(v["V"],profile[5])
             excess = needed > available
             line = (f"{v['Hz']:g} Hz el.   /   {v['A']:g} A   /   Phase {needed:.2f} V required, {available:.2f} V available"
-                    f"   /   Auto PI at {bus:g} V")
+                    + ("   /   Estimated ripple, 33.8 V" if replay else f"   /   Auto PI at {bus:g} V"))
             line += (f"\n{'VOLTAGE LIMIT' if excess else 'Estimated ceiling'}   {maxhz:.1f} Hz at Id = 0. "
                      + ("PI cannot supply the missing voltage. Try 95% Hz." if excess else f"{profile[0]}   /   {v['Angle']:g}° error"))
+            if scenario:
+                line = ("Free wheel, estimated inertia" if scenario=="free" else "Forced speed, external drive to 376 Hz")
+                line += "   /   Fixed test settings, independent of profile. CSV includes speed and Iq command."
+                excess = pair[1][2] is not None or any(x["vector"]>28.01 for x in pair[1][0])
+                self.stats.configure(foreground=RED if excess else MUTED)
             self.note.configure(text=line,foreground=RED if excess else MUTED)
             by_time = {}
-            for name,(rows,_,_) in zip(["Manual","Auto"],pair):
+            for name,(rows,_,_) in zip(names,pair):
                 for r in rows:
                     x = by_time.setdefault(r["ms"],dict(ms=r["ms"],request=r["request"],limit=r["limit"]))
-                    for k in ("phase","ADC","Iq","Id","battery","duty"):
+                    for k in ("phase","ADC","Iq","Id","battery","duty","Hz","vector","command"):
+                        if k not in r:
+                            continue
                         x[name+" "+k] = r[k]
             keys = list(dict.fromkeys(k for row in by_time.values() for k in row))
             self.rows = [{k:by_time[t].get(k) for k in keys} for t in sorted(by_time)]
@@ -376,4 +412,8 @@ class SimPage(Base):
         view = self.view.get()
         keys = {"Phase peaks":["Manual phase","Auto phase","limit"],"Iq / Id":["Manual Id","Auto Id"],
                 "Battery":["Manual battery","Auto battery"],"Duty %":["Manual duty","Auto duty"]}[view]
-        self.plot.set(self.rows,[("A",["Manual Iq","Auto Iq","request"]),("%" if view=="Duty %" else "A",keys)])
+        iq = ["Manual Iq","Auto Iq","request"]
+        if "Before Iq" in self.rows[0]:
+            iq,keys = ([k.replace("Manual ","Before ").replace("Auto ","After ") for k in group]
+                       for group in (iq,keys))
+        self.plot.set(self.rows,[("A",iq),("%" if view=="Duty %" else "A",keys)])

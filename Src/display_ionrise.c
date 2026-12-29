@@ -1,3 +1,7 @@
+#include "lishui_target.h"
+#ifdef ION_HALL_BOARD
+#include "ionrise_hall_display_ionrise.inc"
+#else
 /*
  * display_ionrise.c - IONRISE display protocol (iondisp), EBiCS Lishui port. See display_ionrise.h and
  * ionrise/IONRISE_PROTOCOL.md (section 9.1). The protocol logic is in ionrise/ionctrl.c; here are its hooks.
@@ -274,5 +278,7 @@ void Ionrise_Service(void)
 	ionc_service((uint16_t) HAL_GetTick());                  // link supervision
 	if (ION.reset && huart1.gState == HAL_UART_STATE_READY) NVIC_SystemReset();   // the answer is out
 }
+
+#endif
 
 #endif

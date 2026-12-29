@@ -14,6 +14,8 @@ with tempfile.TemporaryDirectory(prefix="IonRise-") as tmp:
     subprocess.run([sys.executable, "-m", "PyInstaller", "--onefile", "--windowed",
                     "--noconfirm", "--noupx", "--name", "IonRiseSetApp",
                     "--paths", str(root / "tools"), "--add-data", str(app / "trip1.csv") + ";.",
+                    "--add-data", str(app / "trip107.csv") + ";.",
+                    "--add-data", str(app / "trip376.csv") + ";.",
                     "--paths", str(root / "kunteng"), "--paths", str(app),
                     "--collect-all", "libusb_package", "--hidden-import", "usb.backend.libusb1",
                     "--add-data", str(app / "ionrise*.png") + ";.", "--icon", str(icon),
@@ -23,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="IonRise-") as tmp:
     # Keep the working application in place if Windows has it open.
     built = Path(tmp) / "IonRiseSetApp.exe"
     import shutil
-    staged = root / "IonRiseSetApp-new.exe"
+    staged = root / "IonRiseSetApp-staged.exe"
     shutil.copyfile(built, staged)
     try:
         staged.replace(root / "IonRiseSetApp.exe")

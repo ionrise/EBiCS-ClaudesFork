@@ -26,6 +26,17 @@ def check():
         page.on_show()
         assert page.profile_box.get() == profiles.name
         assert "sensorless" not in page.vars and page.read_btn.winfo_exists()
+        assert [page.nb.tab(t,"text") for t in page.nb.tabs()] == ["Basic", "Advanced"]
+        assert "Field weakening" in page.groups["Advanced"].get_children()
+        for kind, backend in (("lishui", ui.core), ("kunteng", ui.kt)):
+            keys = [k for groups in page.GROUPS[kind].values() for group in groups.values() for k in group.split()]
+            assert sorted(keys) == sorted(f[0] for f in backend.FIELDS if f[0] != "sensorless")
+        assert "fw_erpm" in page.vars
+        page.vars["fw_erpm"].set("10800")
+        import struct
+        test_cfg = cfg.copy()
+        assert not ui.read_fields(page.vars, test_cfg, ui.core)
+        assert struct.unpack_from("<I",ui.core.settings_block(test_cfg),196)[0] == 10800
         scope = ui.ScopePage(app, app)
         scope.action(4)
         assert len(scope.rows) == 256 and scope.rows[64]["ms"] == 0

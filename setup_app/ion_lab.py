@@ -164,7 +164,36 @@ def operating_point(v):
     return needed,available,fmax
 
 
-def simulate(v, phase, battery, auto=False, full_voltage=None):
+class AngleTracker:
+    """Predict in wrapped Q31 and correct phase and speed each FOC period."""
+    def __init__(self, phase, speed):
+        self.phase, self.speed = phase, speed
+
+    def update(self, raw):
+        pred = ms.wrap32(self.phase + self.speed)
+        err = ms.wrap32(raw - pred)
+        self.speed = max(-268435456, min(268435456, self.speed + (err >> 11)))
+        self.phase = ms.wrap32(pred + (err >> 5))
+        return self.phase
+
+
+TRIP107 = dict(V=33.8, R=55, L=71, Flux=11.06, Kp=107, Ki=6, Ramp=300, A=15.2, Hz=306, Angle=0)
+
+
+def trip_ripple():
+    """Estimated angle ripple, not a measured rotor error. 64 pre-trip samples."""
+    rows = read_csv(Path(__file__).with_name("trip107.csv"), 8, 38)
+    angles = [0]
+    for a,b in zip(rows, rows[1:]):
+        angles.append(angles[-1] + (b["angle_deg"]-a["angle_deg"]) % 360)
+    # Remove local rotation with a centered 7-point average. Interpolate
+    # to FOC rate and fade in over 14 scope intervals to avoid an angle step.
+    res = [angles[j]-sum(angles[j-3:j+4])/7 for j in range(3,len(angles)-3)]
+    return [round((a+(b-a)*i/8)*min(1,(8*j+i)/112)*2**32/360)
+            for j,(a,b) in enumerate(zip(res,res[1:])) for i in range(8)]
+
+
+def simulate(v, phase, battery, auto=False, full_voltage=None, replay=False, legacy=False):
     """Fixed electrical speed, optional angle step, no hardware access."""
     r, l, flux = v['R']/1000, v['L']/1e6, v['Flux']/1000
     volts, hz = v['V'], v['Hz']
@@ -177,6 +206,8 @@ def simulate(v, phase, battery, auto=False, full_voltage=None):
         raise ValueError("Current request exceeds profile phase limit")
     fw = ms.Firmware(limit, round(battery*1000), vbat_raw=round(volts*1000/ms.CAL_V))
     fw.tuned = True
+    fw.vector_aw = not legacy
+    fw.guard = not legacy
     motor = ms.Motor(r,l,flux,w=2*math.pi*hz)
     for pi in [fw.pi_iq, fw.pi_id]:
         pi.gp, pi.gi = p,i
@@ -196,7 +227,11 @@ def simulate(v, phase, battery, auto=False, full_voltage=None):
     count = 0
     trip = None
     # Pre-roll at zero torque, then a current request and optional rotor angle error.
-    for k in range(-round(.035/ms.TS), round((.09+ramp*.001)/ms.TS)):
+    ripple = trip_ripple() if replay else []
+    start_k = round((.05+ramp*.001)/ms.TS)
+    end_k = start_k+len(ripple) if replay else round((.09+ramp*.001)/ms.TS)
+    tracker = AngleTracker(ms.wrap32(2**31-fw.dth_acc), fw.dth_acc)
+    for k in range(-round(.035/ms.TS), end_k):
         t = k*ms.TS*1000
         request = min(target,(step*(k+1))>>16) if k >= 0 else 0
         currents = motor.phase_currents()
@@ -210,14 +245,103 @@ def simulate(v, phase, battery, auto=False, full_voltage=None):
         if count >= 4:
             trip = t
             break
-        theta = ms.wrap32(int(motor.theta/math.pi*2**31)+2**31+
-                          (round(v['Angle']/180*2**31) if k>=0 else 0))
+        theta = ms.wrap32(int(motor.theta/math.pi*2**31)+2**31)
+        if replay:
+            if k >= start_k:
+                theta = ms.wrap32(theta+ripple[k-start_k])
+            if not legacy:
+                theta = tracker.update(theta)
+        if k >= 0:
+            theta = ms.wrap32(theta+round(v['Angle']/180*2**31))
         fw.i_q_setpoint = request
         prev = fw.switchtime[:]
         fw.foc(a,b,theta)
         x,y,z = ms.leg_voltages(prev,volts)
         motor.step((2*x-y-z)/3,(y-z)/math.sqrt(3),ms.TS)
     # Preserve the pre-trigger history even for trips before the step.
-    if trip is None or trip >= 0:
+    if replay:
+        if k >= start_k:
+            results = results[-(k-start_k+1):]
+        for row in results:
+            row["ms"] -= start_k*ms.TS*1000
+        if trip is not None:
+            trip -= start_k*ms.TS*1000
+    elif trip is None or trip >= 0:
         results = [r for r in results if r["ms"] >= -5]
     return results, (p,i), trip
+
+TRIP376 = dict(V=36, R=55, L=71, Flux=11.06, Kp=107, Ki=6, Ramp=300, A=28, Hz=376, Angle=0)
+
+
+def scope376():
+    """Average electrical speed in the first and last 16 samples before OC."""
+    rows = read_csv(Path(__file__).with_name("trip376.csv"), 8, 38)
+    def rate(group):
+        delta = sum((b["angle_deg"]-a["angle_deg"]) % 360 for a,b in zip(group,group[1:]))
+        return delta*1000/(360*(group[-1]["ms"]-group[0]["ms"]))
+    return rate(rows[:16]), rate(rows[-16:])
+
+
+def run376(free=False, guard=True, bus=36, flux=11.06, inertia=4.8e-5, fw_settings=None):
+    """Hybrid 107/6, 28/18 A. Fit only the end of the imposed ramp to the scope.
+    Free wheel uses estimated electrical inertia, no external load or imposed final speed.
+    Hall angle is ideal during spin-up. Observer blend timing and offset are estimates.
+    """
+    settings = dict(fw_settings or {})
+    erpm = settings.pop('fw_erpm',0)
+    fw = ms.Firmware(737,18000,vbat_raw=round(bus*40), **settings)
+    fw.fw_erpm = erpm
+    fw.guard, fw.vector_aw, fw.tuned = guard, True, True
+    for pi in (fw.pi_iq,fw.pi_id):
+        pi.gp,pi.gi = 107,6
+    motor = ms.Motor(.055,.000071,flux*.001,w=80*2*math.pi)
+    start = min(2000,round(motor.w*motor.lam*3511/bus))
+    fw.pi_iq.integral = fw.pi_iq.out = start << 10
+    fw.dth_acc = round(80*ms.TS*2**32)
+    sine,cosine = ms.sin_cos_q31(ms.wrap32(2**31+(fw.dth_acc>>2)))
+    fw.svpwm(*ms.inv_park_q31(0,start,-sine,cosine))
+    obs = ms.Sensorless(dict(L=3,R=19,lam=2832,gamma=17,offset=0,passive=True))
+    track = AngleTracker(0,0)
+    first,last = scope376()
+    # Averages are 48 scope intervals apart. Extend the fitted slope to 376 Hz.
+    ua = ub = th = oc = 0
+    results = []
+    trip = None
+    for k in range(15000 if free else 10600):
+        if free:
+            if k == 1600:
+                motor.J = inertia
+        else:
+            t = max(0,k-1600)*ms.TS
+            hz = 80+(first-80)*t/.368 if t < .368 else first+(last-first)*(t-.368)/(48*8*ms.TS)
+            motor.w = 2*math.pi*min(376,hz)
+        currents = motor.phase_currents()
+        a,b = (ms.adc_counts(x,-1) for x in currents[:2])
+        peak = max(abs(a),abs(b),abs(a+b))
+        oc = oc+1 if peak>1105 else 0
+        stamp = (k-1500)*ms.TS*1000
+        results.append(dict(ms=stamp, Hz=motor.w/(2*math.pi), request=fw.i_q_setpoint*.038,
+                            command=fw.pi_iq.setpoint*.038, Iq=fw.i_q*.038, Id=fw.i_d*.038,
+                            vector=.038*math.hypot(fw.i_d,fw.i_q), phase=max(map(abs,currents)),
+                            ADC=peak*.038, limit=1105*.038, battery=fw.battery_current/1000, duty=fw.u_abs/20))
+        if oc>=4:
+            trip = stamp
+            break
+        ideal = ms.wrap32(int(motor.theta/math.pi*2**31)+2**31)
+        weight = max(0,min(256,k-1000))
+        theta = ms.wrap32(ideal+((ms.wrap32(th-ideal)>>8)*weight))
+        fw.i_q_setpoint = max(0,min(737,((k-1500)*10062)>>16))
+        prev = fw.switchtime[:]
+        fw.tracker_rate = track.speed if weight == 256 else 0
+        fw.foc(a,b,theta)
+        if k%64==0:
+            obs.sin_delay,obs.cos_delay = ms.sin_cos_q31((59652323*16*abs(fw.dth))>>32)
+        ac,bc = ms.park_q31(*ms.clarke_q31(a,b),obs.sin_delay,obs.cos_delay)
+        ea,eb = obs.observer((ua*fw.vbat_raw*obs.obs_cal_v)>>11,(-ub*fw.vbat_raw*obs.obs_cal_v)>>11,
+                             -ac*38*256,-bc*38*256)
+        th = ms.wrap32(track.update(ms.atan2_q31(ea,-eb))+round(92.05/360*2**32))
+        s,c = ms.sin_cos_q31(theta)
+        ua,ub = ms.inv_park_q31(fw.u_d,fw.u_q,-s,c)
+        x,y,z = ms.leg_voltages(prev,bus)
+        motor.step((2*x-y-z)/3,(y-z)/math.sqrt(3),ms.TS)
+    return results,(107,6),trip

@@ -29,6 +29,7 @@ def unpack(block, base, cal, sensorless):
              voltage_ramp_v=v["voltage_ramp_mv"]/1000, reverse=v["reverse"]<0,
              wheel_mm=v["wheel_circumference"], pas_magnets=v["pas_imp_per_turn"],
              pulses_per_rev=v["pulses_per_revolution"], motor_temp_derate=v["motor_temp_threshold"],
+             fw_erpm=struct.unpack_from("<I",block,196)[0],
              fw_ramp_ms=v["fw_ramp_ms"] or 500,fw_voltage_pct=v["fw_voltage_pct"] or 90,
              obs_angle_deg=v["obs_angle_offset"]*180/2**31)
     s["wheel"] = next((name for name,mm in core.WHEELS if mm==s["wheel_mm"]), "custom")

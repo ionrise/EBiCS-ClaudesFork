@@ -225,8 +225,11 @@ FIELDS = [
     ("regen_max_a", "Regen max into battery", "float", 0.0, "advanced", "A", ""),
     ("fw_current_a", "Field weakening: max current", "float", 0.0, "advanced", "A",
      "More top speed: when the battery voltage is used up, a negative d current lowers the motor's back-EMF. "
-     "Max d current, 0 = off. Start with 20 ... 40 % of the phase current. The motor current (d and q together) "
+     "Max d current, 0 = off. Check the rated rotor speed before enabling. The motor current (d and q together) "
      "stays within the phase current, so less torque is left at high speed. Watch the motor temperature."),
+    ("fw_erpm", "FW RPM limit (electrical)", "int", 0, "advanced", "eRPM",
+     "Electrical RPM = motor RPM x pole pairs. With FW enabled, drive torque tapers from about 84% to zero by 96% to allow for speed lag. "
+     "0 disables this extra limit. No active braking or protection against external overspeed."),
     ("fw_battery_a", "Field weakening: battery current", "float", 0.0, "advanced", "A",
      "Battery current limit while field weakening (0 = the normal battery current). Limits the power at high speed."),
     ("fw_ramp_ms", "Field weakening: ramp", "int", 500, "advanced", "ms",
@@ -397,6 +400,8 @@ def check_settings(s):
             p.append(f"Assist level {n} must be 0 ... 100 %.")
     if not 0 <= int(s.get("melody_pct", 50)) <= 100:
         p.append("Startup melody volume must be 0 ... 100 %.")
+    if not 0 <= int(s.get("fw_erpm", 0)) <= 60000:
+        p.append("FW speed limit must be 0 ... 60000 electrical RPM.")
     if not 50 <= int(s.get("fw_voltage_pct", 90)) <= 98:
         p.append("Field weakening voltage use must be 50 ... 98 %.")
     return p
@@ -448,6 +453,7 @@ def generate_config_h(s):
     d("VOLTAGE_MIN", int(cutoff / cal_v)); d("VOLTAGE_MAX", int(vmax / cal_v)); d("SPEC_ANGLE", s["spec_angle"])
     d("CURRENT_RAMP_MS", max(0, min(10000, int(s.get("current_ramp_ms", 300)))))
     d("FW_CURRENT_MAX", units(s.get("fw_current_a", 0) or 0)); d("FW_BATTERY_CURRENT_MAX", ma(s.get("fw_battery_a", 0) or 0))
+    d("FW_ERPM", int(s.get("fw_erpm", 0)))
     d("FW_RAMP_MS", max(1, min(10000, int(s.get("fw_ramp_ms", 500))))); d("FW_VOLTAGE_PCT", max(50, min(98, int(s.get("fw_voltage_pct", 90) or 90))))
     d("MELODY_PCT", max(0, min(100, int(s.get("melody_pct", 50)))))
     if s.get("param_id"):   # temporary firmware that measures the motor parameters (sensorless setup)
@@ -570,6 +576,8 @@ def settings_block(s):
     f = sum(1 << i for i, k in enumerate(SETTINGS_FLAGS) if flags[k])
     body = struct.pack("<IHHI", SETTINGS_MAGIC, SETTINGS_VERSION, SETTINGS_BLOCK_SIZE, f)
     body += struct.pack(f"<{len(SETTINGS_FIELDS)}i", *[v[k] for k in SETTINGS_FIELDS])
+    body += bytes(196 - len(body))  # preserve motor gain slots at 188/192
+    body += struct.pack("<I", int(s.get("fw_erpm", 0)))
     body += bytes(SETTINGS_BLOCK_SIZE - 4 - len(body))
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 
@@ -583,6 +591,23 @@ def build_firmware(settings, log=print, root=None):
     root can be a copy of the repository (Src, Inc, Drivers, Startup, make), used by build_variants.py."""
     root = Path(root or REPO)
     debug_dir, make_dir = root / "Debug", root / "make"
+    if settings["display"] == "IONRISE" and not settings.get("sensorless"):
+        target = root / "Inc" / "lishui_target.h"
+        if not target.is_file() or not (root / "Src" / "ionrise_hall_main.inc").is_file():
+            log("ERROR: incomplete IONRISE Hall firmware. Update the whole repository.")
+            return False
+        version = re.search(r"#define ION_HALL_VERSION 0x([0-9a-fA-F]{4})", target.read_text())
+        if not version:
+            log("ERROR: missing IONRISE Hall firmware version.")
+            return False
+        number = int(version[1], 16)
+        log(f"IONRISE Hall {number >> 8}.{number & 255} bench build, FW disabled, torque taper to 10800 eRPM")
+        if settings.get("speed_throttle") or settings.get("disable_dyn_adc"):
+            log("ERROR: this board requires dynamic current sampling and current-mode throttle.")
+            return False
+        if float(settings.get("fw_current_a", 0) or 0) != 0:
+            log("ERROR: field weakening is locked on the bench target. Set FW current to 0 A.")
+            return False
     gcc, make = find_toolchain()
     if not gcc or not make:
         log("ERROR: ARM compiler or make not found. Install STM32CubeIDE or System Workbench (Ac6).")

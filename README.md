@@ -1,5 +1,7 @@
 # EBiCS-ClaudesFork
 
+> **IONRISE Hall 1.3 is a bench build.** See the [target notes](LISHUI.md) before installation. Field weakening is disabled on this board. Older descriptions of coasting and speed limits below apply to other builds.
+
 **Open source firmware and easy setup tools for Lishui and Kunteng e-bike controllers.**
 
 | Controller | Chip | Firmware | Set up with |
