@@ -363,11 +363,9 @@ def wheel_circumference(s):
 def battery_adc_window(full_mv, cal_v=25):
     """IONRISE Hall battery ADC plausibility window in counts (Src/ionrise_hall_main.inc)."""
     cal_v = max(1, int(cal_v))
-    vmax = min(100000, max(20000, int(full_mv)))
-    hi_mv = vmax + (vmax >> 3)
-    if hi_mv < vmax + 4000:
-        hi_mv = vmax + 4000
-    lo = 8000 // cal_v
+    vmax = int(full_mv)
+    hi_mv = vmax + 8000
+    lo = 20000 // cal_v
     hi = min(4095, hi_mv // cal_v)
     return lo, hi
 
@@ -427,10 +425,8 @@ def check_settings(s):
         if cutoff / cal_v > 4095 or full / cal_v > 4095:
             p.append("Battery voltage is outside the 12-bit ADC range for this voltage calibration.")
         if s.get("display") == "IONRISE" and not s.get("sensorless"):
-            lo, hi = battery_adc_window(full, cal_v)
-            counts = full // cal_v
-            if counts < lo or counts > hi:
-                p.append("Full charge voltage is outside the IONRISE Hall battery ADC window.")
+            if full < 20000:
+                p.append("IONRISE Hall needs a full charge voltage of at least 20 V.")
     if not 50 <= int(s.get("fw_voltage_pct", 90)) <= 98:
         p.append("Field weakening voltage use must be 50 ... 98 %.")
     if s.get("manual_current_pi"):

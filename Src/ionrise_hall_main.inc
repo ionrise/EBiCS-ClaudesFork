@@ -2244,22 +2244,14 @@ int main(void)
 	/* USER CODE BEGIN 4 */
 
 	// Duplicate bus and throttle in reverse order. Check the internal reference too.
-// Battery ADC window follows the configured pack so 13S/14S (and custom) voltages
-// pass, while a stuck-low, stuck-high or disconnected reading still fails.
+// Battery ADC window follows the configured pack so 13S/14S voltages pass.
+// Below 20 V or more than 8 V above full charge is treated as a broken reading.
 static int valid_frame(const volatile uint16_t *f)
 {
-    int32_t cal = CAL_V > 0 ? CAL_V : 1;
-    int32_t vmax = RS.battery_voltage_max;
-    if (vmax < 20000) vmax = 20000;
-    if (vmax > 100000) vmax = 100000;
-    int32_t hi_mv = vmax + (vmax >> 3);          // 12.5 % headroom for regen and charger
-    if (hi_mv < vmax + 4000) hi_mv = vmax + 4000; // at least 4 V above full charge
-    int32_t lo = 8000 / cal;                     // 8 V: disconnected or stuck-low ADC
-    int32_t hi = hi_mv / cal;
-    if (hi > 4095) hi = 4095;                    // 12-bit ADC rail
+    unsigned v = f[0];
     return f[8]>=1300 && f[8]<=1690 && f[7]>=1200 && f[7]<=2200 &&
-           (int32_t)f[0]>=lo && (int32_t)f[0]<=hi &&
-           (unsigned)(f[1]-f[9]+96)<=192 && (unsigned)(f[0]-f[10]+96)<=192;
+           v>=800 && v * (unsigned)CAL_V <= (unsigned)RS.battery_voltage_max + 8000u &&
+           (unsigned)(f[1]-f[9]+96)<=192 && (unsigned)(v-f[10]+96)<=192;
 }
 // TIM3 owns this DMA transfer. Never reuse an incomplete sequence.
 static void adc_scan(void)

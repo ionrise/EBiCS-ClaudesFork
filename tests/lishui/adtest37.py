@@ -69,7 +69,7 @@ int main(){
   v[0]=v[10]=1804; assert(valid_frame(v)); // above the old 45 V ceiling
   RS.battery_voltage_max=42000;
   v[0]=v[10]=1452; assert(valid_frame(v));
-  v[0]=v[10]=2000; assert(!valid_frame(v)); // 50 V is above 36 V + headroom
+  v[0]=v[10]=2001; assert(!valid_frame(v)); // just above 36 V full charge + 8 V
  }
  puts("PASS 13S/14S battery ADC window and broken-reading rejection");
 }"""
