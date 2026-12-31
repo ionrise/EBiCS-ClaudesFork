@@ -114,7 +114,7 @@ const EB = (() => {
     if (D(s, "phase_current_a") <= 0) p.push("Motor current must be above 0.");
     if (D(s, "battery_current_a") <= 0 || D(s, "battery_current_a") > 60) p.push("Battery current must be 0..60 A.");
     const absA = has(s, "abs_current_a") ? D(s, "abs_current_a") : 48;
-    if (absA < 1 || absA > 110) p.push("Max phase current (trip) must be 1..110 A.");
+    if (absA < 5 || absA > 110) p.push("Max phase current (trip) must be 5..110 A.");
     if (D(s, "phase_current_a") > absA) p.push("Max phase current (trip) must be at least the motor current max.");
     return p;
   }

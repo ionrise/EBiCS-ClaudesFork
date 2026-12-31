@@ -444,7 +444,7 @@ when magic, version and size match and the CRC-32 (IEEE, as zlib) of bytes 0–2
 | 188 | i32 | cur_gain_p | gain | hidden | 0–32767 | L |
 | 192 | i32 | cur_gain_i | gain | hidden | 0–32767 | L |
 | 196 | u32 | fw_erpm | electrical rpm | eRPM | 0–60000 | L |
-| 200 | i32 | abs_current_max_ma | mA | A, 0.1 (max phase current trip) | phase limit … board max, or 0 = unset | L |
+| 200 | i32 | abs_current_max_ma | mA | A, 0.1 (max phase current trip) | 5000…110000 mA, at least the phase limit, or 0 = unset | L |
 | 204 | u32 ×12 | reserved | 0 | hidden | 0 | – |
 | 252 | u32 | crc | CRC-32 of 0–251 | hidden, recomputed by the display | | – |
 

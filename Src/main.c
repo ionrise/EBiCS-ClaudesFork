@@ -2409,17 +2409,21 @@ int main(void)
 			} // end case
 #endif
 
-			//software overcurrent trip: a phase current above the limit for 4 FOC cycles in a row switches the PWM off
-			//(the hardware break input is not used on this board)
+			//software overcurrent trip: the first phase-current sample above the limit switches the PWM off.
+			// A raw ADC sample within 17 counts of either rail is saturation: trip immediately, even if the
+			// configured trip is above what this offset and CAL_I can measure.
 			{
+				int16_t i16_raw1 = (int16_t) ADC1->JDR1, i16_raw2 = (int16_t) ADC2->JDR1;
+				uint8_t ui8_rail = (uint32_t)(i16_raw1 + ADC1->JOFR1 - 17u) > 4061u ||
+				                   (uint32_t)(i16_raw2 + ADC2->JOFR1 - 17u) > 4061u;
 				int16_t i16_a = i16_ph1_current < 0 ? -i16_ph1_current : i16_ph1_current;
 				int16_t i16_b = i16_ph2_current < 0 ? -i16_ph2_current : i16_ph2_current;
 				int16_t i16_c = i16_ph1_current + i16_ph2_current;
 				if (i16_c < 0) i16_c = -i16_c;
 				if (i16_b > i16_a) i16_a = i16_b;
 				if (i16_c > i16_a) i16_a = i16_c;
-				if (i16_a > i16_oc_limit && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
-					{ // VESC abs over-current: the first sample over the limit faults
+				if ((ui8_rail || i16_a > i16_oc_limit) && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+					{ // VESC abs over-current, or ADC saturation
 						CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 						if (ui8_oc_trips < 3) {
 							volatile int16_t *p = i16_oc_input[ui8_oc_trips];

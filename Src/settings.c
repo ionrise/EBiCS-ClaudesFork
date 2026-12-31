@@ -220,20 +220,20 @@ uint8_t assist_from_level(uint8_t ui8_level)
 }
 
 extern int16_t i16_oc_limit;
-volatile int32_t i32_owner_abs_ma = 37582;
+int32_t i32_owner_abs_ma = 48000;
 uint8_t abs_current_display_ok(int32_t stored_ma, int32_t phase_limit_units) {
 	int32_t cal = (int32_t)(CAL_I >> 8);
 	if (!stored_ma) return 1;
-	return stored_ma <= i32_owner_abs_ma && stored_ma >= phase_limit_units * cal;
+	return (uint32_t)(stored_ma - 5000) <= 105000u && stored_ma <= i32_owner_abs_ma && stored_ma >= phase_limit_units * cal;
 }
 void current_limits_apply(void) {
 	int32_t cal = (int32_t)(CAL_I >> 8);
 	int32_t ma = RS.abs_current_max_ma ? RS.abs_current_max_ma : i32_owner_abs_ma;
-	int32_t counts = ma / cal;
-#ifdef ION_HALL_BOARD
-	if (counts > 989) counts = 989;
-#else
-	if (counts > 1950) counts = 1950;
+	int32_t counts;
+	if ((uint32_t)(ma - 5000) > 105000u) ma = 48000;
+	counts = ma / cal;
+#ifndef ION_HALL_BOARD
+	if (counts > 32767) counts = 32767; /* CAL_I can change; Hall is locked at 38 mA/count */
 #endif
 	if (counts < RS.ph_current_max) counts = RS.ph_current_max;
 	i16_oc_limit = (int16_t)counts;

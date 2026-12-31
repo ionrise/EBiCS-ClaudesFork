@@ -35,6 +35,10 @@ for(int j=1;j<=3;j++){
  assert(tick(990,-495)); assert(tick(-990,495)); assert(!tick(973,-486));
  assert(!tick(0,0));
  assert(tick(-495,-495));assert(!tick(-494,-495));
+ assert(!tick(400,-200));
+ assert(tick(600,500)); /* reconstructed third phase, both samples in range */
+ assert(tick(-996,0)); /* one sampled phase at the rail */
+ assert(tick(-996,-1046)); /* both sampled phases at the rail */
 }
 puts("ADC: all 24576 channel cases, direct and reconstructed OC boundaries OK");}
 """

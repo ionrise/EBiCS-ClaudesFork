@@ -302,10 +302,33 @@ class BikeSettings {
     if (g < 1 || g > 1000) p.add("'Pole pairs x gear ratio' must be 1..1000.");
     if (d('phase_current_a') <= 0) p.add('Motor current must be above 0.');
     if (d('battery_current_a') <= 0 || d('battery_current_a') > 60) p.add('Battery current must be 0..60 A.');
-    if (d('abs_current_a') < 1 || d('abs_current_a') > 110) p.add('Max phase current (trip) must be 1..110 A.');
+    if (d('abs_current_a') < 5 || d('abs_current_a') > 110) p.add('Max phase current (trip) must be 5..110 A.');
     if (d('phase_current_a') > d('abs_current_a')) {
       p.add('Max phase current (trip) must be at least the motor current max.');
     }
     return p;
+  }
+
+  /// Short-side ADC counts before the 17-count rail guard. The third phase is reconstructed, not sampled.
+  int phaseTripMeasureCounts() {
+    final offset = display == 'IONRISE' && !sensorless ? 1006 : 1024;
+    final low = offset - 17;
+    final high = 4095 - 17 - offset;
+    return low < high ? low : high;
+  }
+
+  double phaseTripMeasureA() {
+    final cal = int.tryParse(RegExp(r'^\s*(\d+)').firstMatch(s('cal_i'))?.group(1) ?? '') ?? 38;
+    return phaseTripMeasureCounts() * cal / 1000.0;
+  }
+
+  /// Warning when the trip is above the current the two sampled phases can measure. Not a refusal.
+  String? phaseTripWarning() {
+    final trip = d('abs_current_a');
+    final measurable = phaseTripMeasureA();
+    if (trip <= measurable) return null;
+    return 'Max phase current (trip) is $trip A, above the ${measurable.toStringAsFixed(3)} A '
+        'the sampled phases can measure with this CAL_I and the estimated zero offset. '
+        'The controller still trips when a sampled reading saturates, at about ${measurable.toStringAsFixed(3)} A.';
   }
 }

@@ -2391,7 +2391,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 				if (i16_b > i16_a) i16_a = i16_b;
 				if (i16_c > i16_a) i16_a = i16_c;
 				if ((rail || i16_a > i16_oc_limit) && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
-					if (rail || i16_a > i16_oc_limit) { // VESC abs over-current, or ADC rail
+					{ // VESC abs over-current, or ADC rail
 						CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 						if (ui8_oc_trips < 3) {
 							volatile int16_t *p = i16_oc_input[ui8_oc_trips];

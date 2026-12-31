@@ -174,8 +174,9 @@ FIELDS = [
     ("battery_current_a", "Battery current max", "float", 15.0, "basic", "A",
      "Maximum current taken from the battery. Must not exceed what your battery/BMS allows."),
     ("abs_current_a", "Max phase current (trip)", "float", 48.0, "basic", "A",
-     "Phase overcurrent trip. If the measured phase current stays above this value for 4 control cycles, PWM switches off. "
-     "Must be at least the motor current max, and not above the current the board can measure. Default 48 A. "
+     "Phase overcurrent trip. The first measured sample above this value switches PWM off. "
+     "Allowed range 5 to 110 A, and at least the motor current max. Default 48 A. "
+     "If this is above the current the ADC can measure, the controller still trips when the current reading saturates. "
      "A display may lower it, never raise it above this setup value."),
     ("pas_magnets", "Pedal sensor magnets", "int", 12, "basic", "",
      "Number of magnets/pulses per crank turn of the pedal (PAS) sensor. Usually 12 or 32."),
@@ -378,11 +379,50 @@ def battery_mv(s):
     return cutoff, full, bars
 
 
+def phase_trip_measure_counts(s, offsets=None):
+    """Short-side ADC counts before the 17-count rail guard, from the measured offsets when known."""
+    if offsets:
+        counts = 4095
+        for off in offsets:
+            off = int(off)
+            side = min(off - 17, 4095 - 17 - off)
+            if side < counts:
+                counts = side
+        return max(0, counts)
+    # No measured offset yet. IONRISE Hall accepts offsets from 1006. Other builds start near the raw 1024-count bias.
+    offset = 1006 if s.get("display") == "IONRISE" and not s.get("sensorless") else 1024
+    return min(offset - 17, 4095 - 17 - offset)
+
+
+def phase_trip_measure_a(s, offsets=None):
+    """Phase current at which the ADC saturates, from CAL_I and the offset."""
+    return phase_trip_measure_counts(s, offsets) * cal_i_ma(s.get("cal_i", "38LL<<8")) / 1000.0
+
+
 def phase_trip_max_a(s):
-    """Highest trip the ADC can measure on this board, and not above the 110 A MOSFET rating."""
-    cal = cal_i_ma(s.get("cal_i", "38LL<<8"))
-    counts = 989 if s.get("display") == "IONRISE" and not s.get("sensorless") else 1950
-    return min(110.0, counts * cal / 1000.0)
+    """Highest trip the apps accept. The MOSFET rating is 110 A."""
+    return 110.0
+
+
+def phase_trip_default_a(s):
+    """48 A, lowered only when that default is above the measurable range."""
+    measurable = phase_trip_measure_a(s)
+    return 48.0 if 48.0 <= measurable else round(measurable, 3)
+
+
+def phase_trip_warning(s, offsets=None):
+    """Warning text when the trip is above the measurable range, otherwise None."""
+    try:
+        trip = float(s.get("abs_current_a", 48.0) or 48.0)
+    except (TypeError, ValueError):
+        return None
+    measurable = phase_trip_measure_a(s, offsets)
+    if trip <= measurable:
+        return None
+    source = "the measured zero offset" if offsets else "the selected build's estimated zero offset"
+    return (f"Max phase current (trip) is {trip:g} A, above the {measurable:.3f} A this ADC can measure "
+            f"with CAL_I and {source}. The controller still trips when the current reading saturates, "
+            f"at about {measurable:.3f} A.")
 
 
 def check_settings(s):
@@ -406,9 +446,8 @@ def check_settings(s):
         abs_a = float(s.get("abs_current_a", 48.0) or 48.0)
     except (TypeError, ValueError):
         abs_a = -1
-    trip_max = phase_trip_max_a(s)
-    if not 1.0 <= abs_a <= trip_max:
-        p.append(f"Max phase current (trip) must be 1 ... {trip_max:.1f} A on this board.")
+    if not 5.0 <= abs_a <= 110.0:
+        p.append("Max phase current (trip) must be 5 ... 110 A.")
     if float(s.get("phase_current_a", 0) or 0) > abs_a:
         p.append("Max phase current (trip) must be at least the motor current max, or normal riding would trip.")
     if not 0 <= float(s.get("fw_current_a", 0) or 0) <= float(s.get("phase_current_a", 0) or 0):
@@ -642,9 +681,6 @@ def build_firmware(settings, log=print, root=None):
             return False
         number = int(version[1], 16)
         log(f"IONRISE Hall {number >> 8}.{number & 255} bench build, FW disabled, torque taper to 10800 eRPM")
-        # 48 A is above this board's measurable phase current. The default becomes the measurable maximum.
-        if float(settings.get("abs_current_a", 48.0) or 48.0) > phase_trip_max_a(settings):
-            settings = dict(settings, abs_current_a=round(phase_trip_max_a(settings), 3))
         if check_settings(settings):
             log("ERROR: " + " / ".join(check_settings(settings)))
             return False
@@ -657,6 +693,9 @@ def build_firmware(settings, log=print, root=None):
         if float(settings.get("fw_current_a", 0) or 0) != 0:
             log("ERROR: field weakening is locked on the bench target. Set FW current to 0 A.")
             return False
+    # Lower only the 48 A default when this build cannot measure 48 A. Any other value up to 110 A stays.
+    if float(settings.get("abs_current_a", 48.0) or 48.0) == 48.0 and phase_trip_default_a(settings) < 48.0:
+        settings = dict(settings, abs_current_a=phase_trip_default_a(settings))
     gcc, make = find_toolchain()
     if not gcc or not make:
         log("ERROR: ARM compiler or make not found. Install STM32CubeIDE or System Workbench (Ac6).")

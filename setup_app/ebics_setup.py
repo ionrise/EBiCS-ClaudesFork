@@ -881,6 +881,9 @@ class SettingsPage(Page):
         if err:
             messagebox.showerror("Settings", err)
             return False
+        warn = core.phase_trip_warning(new)
+        if warn:
+            messagebox.showwarning("Max phase current (trip)", warn)
         try:
             self.app.profiles.save(new)
         except (OSError, ValueError) as exc:
@@ -942,6 +945,9 @@ def build_and_flash(app, log, compile_first=True, settings=None):
         for pr in problems:
             log("ERROR: " + pr)
         return False
+    warn = core.phase_trip_warning(settings)
+    if warn:
+        log("WARNING: " + warn)
     if compile_first:
         log("--- building firmware ---")
         if not core.build_firmware(settings, log=log):
