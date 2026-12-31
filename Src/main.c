@@ -691,10 +691,6 @@ int main(void)
 
 	//runtime settings: block written by the Android setup app, or the config.h values
 	settings_load();
-	// software overcurrent trip at 1.5x the max phase current (at least the hall autodetect current, at most the ADC range)
-	i16_oc_limit = (RS.ph_current_max * 3) / 2;
-	if (i16_oc_limit < 500) i16_oc_limit = 500;
-	if (i16_oc_limit > 1950) i16_oc_limit = 1950;
 	// current ramp: full phase current in current_ramp_ms (FOC runs at 15779 Hz, ~16 cycles per ms; 32 bit math:
 	// a 64 bit division here pulled in ~1 KB of library code)
 	i32_ramp_step16 = (RS.current_ramp_ms > 0) ? (int32_t)(((uint32_t)RS.ph_current_max << 16) / ((uint32_t)RS.current_ramp_ms * 16)) : 0;
@@ -702,6 +698,7 @@ int main(void)
 	// field weakening: fw_current_max in fw_ramp_ms (16 FOC cycles per ms), voltage use to keep
 	if (RS.fw_current_max > RS.ph_current_max) RS.fw_current_max = RS.ph_current_max; //Id alone within the phase current
 	settings_seal(); //also the compiled defaults (no CRC in the table)
+	current_limits_apply();
 	i32_fw_step16 = (RS.fw_current_max > 0) ? (int32_t)(((uint32_t)RS.fw_current_max << 16) / ((uint32_t)(RS.fw_ramp_ms ? RS.fw_ramp_ms : 500) * 16)) : 0;
 	if (RS.fw_current_max > 0 && i32_fw_step16 < 1) i32_fw_step16 = 1;
 	i32_fw_u_start = (_U_MAX * (RS.fw_voltage_pct ? RS.fw_voltage_pct : 90)) / 100;
@@ -2412,17 +2409,21 @@ int main(void)
 			} // end case
 #endif
 
-			//software overcurrent trip: a phase current above the limit for 4 FOC cycles in a row switches the PWM off
-			//(the hardware break input is not used on this board)
+			//software overcurrent trip: the first phase-current sample above the limit switches the PWM off.
+			// A raw ADC sample within 17 counts of either rail is saturation: trip immediately, even if the
+			// configured trip is above what this offset and CAL_I can measure.
 			{
+				int16_t i16_raw1 = (int16_t) ADC1->JDR1, i16_raw2 = (int16_t) ADC2->JDR1;
+				uint8_t ui8_rail = (uint32_t)(i16_raw1 + ADC1->JOFR1 - 17u) > 4061u ||
+				                   (uint32_t)(i16_raw2 + ADC2->JOFR1 - 17u) > 4061u;
 				int16_t i16_a = i16_ph1_current < 0 ? -i16_ph1_current : i16_ph1_current;
 				int16_t i16_b = i16_ph2_current < 0 ? -i16_ph2_current : i16_ph2_current;
 				int16_t i16_c = i16_ph1_current + i16_ph2_current;
 				if (i16_c < 0) i16_c = -i16_c;
 				if (i16_b > i16_a) i16_a = i16_b;
 				if (i16_c > i16_a) i16_a = i16_c;
-				if (i16_a > i16_oc_limit && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
-					if (++ui8_oc_count >= 4) {
+				if ((ui8_rail || i16_a > i16_oc_limit) && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+					{ // VESC abs over-current, or ADC saturation
 						CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 						if (ui8_oc_trips < 3) {
 							volatile int16_t *p = i16_oc_input[ui8_oc_trips];

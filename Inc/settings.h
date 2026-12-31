@@ -83,7 +83,8 @@ typedef struct {
 	int32_t cur_gain_p;             // 188  current controllers (Iq, Id) P gain from the motor detect, 0 = config.h
 	int32_t cur_gain_i;             // 192  I gain, 0 = config.h (P_FACTOR_I_Q / I_FACTOR_I_Q)
 	uint32_t fw_erpm;               // 196  electrical rpm, 0 = no additional FW limit
-	uint32_t reserved[13];          // 200  0
+	int32_t abs_current_max_ma;     // 200  max phase current trip, mA. 0 = unset (48 A default). See ABS_CURRENT.md
+	uint32_t reserved[12];          // 204  0
 	uint32_t crc;                   // 252  CRC-32 (IEEE, like zlib) of bytes 0..251
 } ebics_settings_t;
 
@@ -96,6 +97,14 @@ uint8_t settings_check(const ebics_settings_t *f);   // 1 = valid block (the boo
 uint32_t settings_crc32(const uint8_t *data, uint32_t len);
 void settings_seal(void);                         // RS.crc after RS was changed in place (displays read RS as the block)
 uint8_t assist_from_level(uint8_t ui8_level);     // display level 1..5 -> 0..255 (RS.assist_pct)
+
+// Max phase current (trip). Owner value is the setup-app trip loaded at boot.
+// A display may lower it, never raise it above the owner value.
+#define PHASE_TRIP_DEFAULT_MA   48000
+#define PHASE_TRIP_MOSFET_MA    110000
+extern int32_t i32_owner_abs_ma;                  // setup-app trip, mA
+uint8_t abs_current_display_ok(int32_t stored_ma, int32_t phase_limit_units);
+void current_limits_apply(void);                  // set i16_oc_limit from the trip setting
 
 #define RS_FLAG(f) ((RS.flags & (f)) != 0)
 

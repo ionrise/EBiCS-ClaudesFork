@@ -203,11 +203,15 @@ uint8_t ionc_port_apply(uint8_t mode)
 {
 	if (mode & ION_APPLY_PERSIST) return ION_E_UNSUPPORTED;    // no free flash page
 	if (!settings_check((const ebics_settings_t *) staging)) return ION_E_INVALID;
+	// Display may lower the absolute max current, or leave it unset (0). It may not raise it.
+	if (!abs_current_display_ok(((const ebics_settings_t *) staging)->abs_current_max_ma,
+			((const ebics_settings_t *) staging)->ph_current_max)) return ION_E_RANGE;
 	if (mode & ION_APPLY_LIVE) {
 		__disable_irq();
 		memcpy(&RS, staging, EBICS_SETTINGS_SIZE);
 		__enable_irq();
 		ui8_settings_source = 3;
+		current_limits_apply();
 	}
 	if (mode & ION_APPLY_REBOOT) {
 		memcpy(ion_handoff.block, staging, EBICS_SETTINGS_SIZE);

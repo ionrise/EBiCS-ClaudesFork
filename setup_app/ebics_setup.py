@@ -734,7 +734,7 @@ class SettingsPage(Page):
                 "Display & sound": "display melody_pct",
                 "Battery": "battery full_voltage_v voltage_min_v voltage_ramp_v",
                 "Wheel & speed": "wheel wheel_mm gear_ratio reverse speed_limit legal_mode",
-                "Drive current": "phase_current_a battery_current_a current_ramp_ms walk_current_a",
+                "Drive current": "phase_current_a battery_current_a abs_current_a current_ramp_ms walk_current_a",
                 "Pedals & throttle": "pas_magnets torque_sensor throttle",
                 "Assist levels": "assist_1_pct assist_2_pct assist_3_pct assist_4_pct assist_5_pct individual_profile",
             },
@@ -881,6 +881,9 @@ class SettingsPage(Page):
         if err:
             messagebox.showerror("Settings", err)
             return False
+        warn = core.phase_trip_warning(new)
+        if warn:
+            messagebox.showwarning("Max phase current (trip)", warn)
         try:
             self.app.profiles.save(new)
         except (OSError, ValueError) as exc:
@@ -942,6 +945,9 @@ def build_and_flash(app, log, compile_first=True, settings=None):
         for pr in problems:
             log("ERROR: " + pr)
         return False
+    warn = core.phase_trip_warning(settings)
+    if warn:
+        log("WARNING: " + warn)
     if compile_first:
         log("--- building firmware ---")
         if not core.build_firmware(settings, log=log):

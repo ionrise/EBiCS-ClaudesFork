@@ -70,6 +70,8 @@ const fields = <Field>[
       unit: 'A', help: 'Maximum motor phase current = motor power. Start low (10-15 A) and increase slowly.'),
   Field('battery_current_a', 'Battery current max', FieldKind.decimal, 15.0, 'basic',
       unit: 'A', help: 'Maximum current taken from the battery. Must not exceed what your battery/BMS allows.'),
+  Field('abs_current_a', 'Max phase current (trip)', FieldKind.decimal, 48.0, 'basic',
+      unit: 'A', help: 'Phase overcurrent trip. Must be at least the motor current max. Default 48 A.'),
   Field('pas_magnets', 'Pedal sensor magnets', FieldKind.integer, 12, 'basic',
       help: 'Number of magnets/pulses per crank turn of the pedal (PAS) sensor. Usually 12 or 32.'),
   Field('torque_sensor', 'Torque sensor', FieldKind.boolean, false, 'basic',
@@ -300,6 +302,33 @@ class BikeSettings {
     if (g < 1 || g > 1000) p.add("'Pole pairs x gear ratio' must be 1..1000.");
     if (d('phase_current_a') <= 0) p.add('Motor current must be above 0.');
     if (d('battery_current_a') <= 0 || d('battery_current_a') > 60) p.add('Battery current must be 0..60 A.');
+    if (d('abs_current_a') < 5 || d('abs_current_a') > 110) p.add('Max phase current (trip) must be 5..110 A.');
+    if (d('phase_current_a') > d('abs_current_a')) {
+      p.add('Max phase current (trip) must be at least the motor current max.');
+    }
     return p;
+  }
+
+  /// Short-side ADC counts before the 17-count rail guard. The third phase is reconstructed, not sampled.
+  int phaseTripMeasureCounts() {
+    final offset = display == 'IONRISE' && !sensorless ? 1006 : 1024;
+    final low = offset - 17;
+    final high = 4095 - 17 - offset;
+    return low < high ? low : high;
+  }
+
+  double phaseTripMeasureA() {
+    final cal = int.tryParse(RegExp(r'^\s*(\d+)').firstMatch(s('cal_i'))?.group(1) ?? '') ?? 38;
+    return phaseTripMeasureCounts() * cal / 1000.0;
+  }
+
+  /// Warning when the trip is above the current the two sampled phases can measure. Not a refusal.
+  String? phaseTripWarning() {
+    final trip = d('abs_current_a');
+    final measurable = phaseTripMeasureA();
+    if (trip <= measurable) return null;
+    return 'Max phase current (trip) is $trip A, above the ${measurable.toStringAsFixed(3)} A '
+        'the sampled phases can measure with this CAL_I and the estimated zero offset. '
+        'The controller still trips when a sampled reading saturates, at about ${measurable.toStringAsFixed(3)} A.';
   }
 }

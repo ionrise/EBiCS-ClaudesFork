@@ -722,14 +722,12 @@ int main(void)
     if (RS.ph_current_max > 973) RS.ph_current_max=973;
     RS.fw_current_max=0; // Locked until rotor rating and pole count are verified.
     if (!RS.fw_erpm || RS.fw_erpm>BENCH_ERPM) RS.fw_erpm=BENCH_ERPM;
-    i16_oc_limit = (RS.ph_current_max * 3) / 2;
-    if (i16_oc_limit < 500) i16_oc_limit = 500;
-    if (i16_oc_limit > 989) i16_oc_limit = 989;
     // current ramp: full phase current in current_ramp_ms (FOC runs at 15779 Hz, ~16 cycles per ms; 32 bit math:
 	// a 64 bit division here pulled in ~1 KB of library code)
 	i32_ramp_step16 = (RS.current_ramp_ms > 0) ? (int32_t)(((uint32_t)RS.ph_current_max << 16) / ((uint32_t)RS.current_ramp_ms * 16)) : 0;
 	if (RS.current_ramp_ms > 0 && i32_ramp_step16 < 1) i32_ramp_step16 = 1;
 	settings_seal();
+	current_limits_apply();
     ui16_throttle_offset = RS.throttle_offset;
 	i8_direction = RS.reverse;
 	uint32_PAS_counter = RS.pas_timeout+1;
@@ -2393,7 +2391,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 				if (i16_b > i16_a) i16_a = i16_b;
 				if (i16_c > i16_a) i16_a = i16_c;
 				if ((rail || i16_a > i16_oc_limit) && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
-					if (rail || i16_a > 989 || ++ui8_oc_count >= 4) {
+					{ // VESC abs over-current, or ADC rail
 						CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 						if (ui8_oc_trips < 3) {
 							volatile int16_t *p = i16_oc_input[ui8_oc_trips];

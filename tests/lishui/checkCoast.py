@@ -137,7 +137,7 @@ int main(){
 Path('coastADC.c').write_text(c)
 sp.run(['zig','cc','-O1','-fsanitize=undefined','coastADC.c','-o','coastADC.exe'],check=True)
 sp.run(['./coastADC.exe'],check=True)
-for p in ['railtest37.py','adtest37.py','ncunit37.py']:
+for p in ['railtest37.py','railmain.py','adtest37.py','ncunit37.py']:
  sp.run([sys.executable,p],check=True)
 from pathlib import Path
 import subprocess as sp
