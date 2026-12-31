@@ -227,8 +227,8 @@ class Firmware:
             if not self.brake:
                 head = 1980 - (self.u_demand16 >> 4)
                 limit = min(limit, max(0, r*head//100))
-                cap = getattr(self, "fw_erpm", 0)
-                if self.fw_step16 and cap:
+                cap = getattr(self, "fw_erpm", 0) or getattr(self, "rpm_limit", 0)
+                if cap:
                     rate = max(abs(self.dth >> 8),abs(getattr(self,"tracker_rate",0) >> 8))
                     rpm = (rate*60) >> 10
                     limit = limit*max(0,min(cap,8*(cap-rpm)))//cap

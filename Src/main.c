@@ -3720,7 +3720,8 @@ detect_end:
 				}
 #endif
 				// Electrical rpm. Use absolute speed for either motor direction.
-				if (i32_fw_step16 && RS.fw_erpm) {
+				// RPM limit applies whenever it is set, with field weakening on or off.
+				if (RS.rpm_limit) {
 					// The 16 ms filter lags on acceleration. Use the faster
 					// tracker only after the observer has taken over.
 					int32_t rate = i32_dtheta >> 8;
@@ -3734,10 +3735,10 @@ detect_end:
 #endif
 					// 1024 instead of 1063 counts/Hz gives 3.7% coast margin.
 					int32_t rpm = (rate * 60) >> 10;
-					int32_t left = (int32_t)RS.fw_erpm - rpm;
+					int32_t left = (int32_t)RS.rpm_limit - rpm;
 					if (left <= 0) limit = 0;
-					else if (left * 8 < (int32_t)RS.fw_erpm)
-						limit = limit * (left * 8) / (int32_t)RS.fw_erpm;
+					else if (left * 8 < (int32_t)RS.rpm_limit)
+						limit = limit * (left * 8) / (int32_t)RS.rpm_limit;
 				}
 			}
 			int32_t room = r*r - d*d;

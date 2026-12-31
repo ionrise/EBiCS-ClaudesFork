@@ -122,6 +122,8 @@ the raw ADC value and the motor temperature for tuning.
   mode: PAS, throttle, walk assist, display and VESC commands.
 - Both ramps use the same width, *Soft voltage ramp width* (default 1.0 V). Battery bars follow the two voltages.
 
+**RPM limit** (basic settings *Wheel & speed*, electrical RPM, 0 = off): drive torque tapers to zero at this electrical speed with field weakening on or off. Electrical RPM = motor RPM × pole pairs. It cannot brake an overspeeding wheel.
+
 **Field weakening** (advanced settings *Field weakening: ...*, off by default): more top speed once the battery
 voltage is used up. Like VESC it adds a negative d current, but closed loop: the firmware keeps the voltage the
 current controllers ask for at *voltage use* (default 90 %) of the maximum and moves the d current, at most *max

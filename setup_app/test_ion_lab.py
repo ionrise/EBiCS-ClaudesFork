@@ -19,6 +19,23 @@ class LabTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<III",block,188),(0,0,15000))
         self.assertEqual(controller_read.unpack(block,s,38,False)["fw_erpm"],15000)
         self.assertTrue(core.check_settings(dict(s,fw_erpm=60001)))
+        self.assertIn("RPM limit", core.FIELD_BY_KEY["fw_erpm"][1])
+        self.assertEqual(core.FIELD_BY_KEY["fw_erpm"][5], "eRPM")
+
+    def test_battery_adc_window(self):
+        core = lab.core
+        for cells, full in ((13, 54600), (14, 58800), (10, 42000)):
+            lo, hi = core.battery_adc_window(full, 25)
+            counts = full // 25
+            self.assertGreaterEqual(counts, lo)
+            self.assertLessEqual(counts, hi)
+            self.assertLess(hi, 4095)
+            s = dict(core.default_settings(), display="IONRISE", sensorless=False, battery=cells)
+            self.assertFalse(core.check_settings(s))
+        lo, hi = core.battery_adc_window(54600, 25)
+        self.assertFalse(lo <= 0 <= hi)
+        self.assertFalse(lo <= 4000 <= hi)
+        self.assertTrue(core.check_settings(dict(core.default_settings(), cal_v=10, battery=13)))
 
     def test_fw_speed_and_vector(self):
         def command(hz,fw=200,d=0,voltage=0):
@@ -30,10 +47,15 @@ class LabTests(unittest.TestCase):
         for sign in (-1,1):
             self.assertEqual(command(sign*250),0)
             self.assertTrue(0 < command(sign*235) < 737)
-            self.assertEqual(command(sign*250,0),737)
+            self.assertEqual(command(sign*250,0),0)
             self.assertEqual(command(100,0,sign*750),0)
             self.assertLessEqual(command(100,0,sign*600)**2+600**2,737**2)
         self.assertEqual(command(200,0,0,1980),0)
+        x = lab.ms.Firmware(737,18000,fw_current_max=0)
+        x.guard,x.fw_erpm,x.dth = True,0,round(250*lab.ms.TS*2**32)
+        x.i_d,x.i_q_setpoint,x.u_demand16 = 0,737,0
+        x.runPIcontrol()
+        self.assertEqual(x.pi_iq.setpoint,737)
 
     def test_free_wheel_speed_limit(self):
         for rpm in (6000,15000,18000):
