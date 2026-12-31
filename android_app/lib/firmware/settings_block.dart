@@ -132,10 +132,10 @@ class SettingsBlock {
       b.setInt32(12 + 4 * i, v[fieldNames[i]]!, Endian.little);
     }
     final bytes = b.buffer.asUint8List();
-    final absA = s.values.containsKey('abs_current_a') ? s.d('abs_current_a') : 30.0;
+    final absA = s.values.containsKey('abs_current_a') ? s.d('abs_current_a') : 48.0;
     var absMa = pyRound(absA * 1000);
-    if (absMa < 5000) absMa = 5000;
-    if (absMa > 60000) absMa = 60000;
+    if (absMa < 1000) absMa = 1000;
+    if (absMa > 110000) absMa = 110000;
     b.setInt32(200, absMa, Endian.little);
     b.setUint32(size - 4, crc32(Uint8List.sublistView(bytes, 0, size - 4)), Endian.little);
     return bytes;

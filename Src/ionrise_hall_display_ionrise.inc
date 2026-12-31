@@ -219,7 +219,8 @@ uint8_t ionc_port_apply(uint8_t mode)
     if (mode & ION_APPLY_PERSIST) return ION_E_UNSUPPORTED;    // no free flash page
 	if (!settings_check((const ebics_settings_t *) staging)) return ION_E_INVALID;
 	// Display may lower the absolute max current, or leave it unset (0). It may not raise it.
-	if (!abs_current_display_ok(((const ebics_settings_t *) staging)->abs_current_max_ma)) return ION_E_RANGE;
+	if (!abs_current_display_ok(((const ebics_settings_t *) staging)->abs_current_max_ma,
+			((const ebics_settings_t *) staging)->ph_current_max)) return ION_E_RANGE;
 	// 37 A board ceiling, including display profiles and RAM handoff.
     ebics_settings_t *test = (ebics_settings_t *) staging;
     if (test->ph_current_max > 973) test->ph_current_max=973;

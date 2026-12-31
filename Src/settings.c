@@ -8,15 +8,8 @@
 #include "config.h"
 #include "main.h"
 #include "settings.h"
-#include "lishui_target.h"
 #if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
 #include "display_ionrise.h"
-#endif
-
-#ifndef ABS_CURRENT_MAX_MA
-#define ABS_CURRENT_MAX_CFG 60000
-#else
-#define ABS_CURRENT_MAX_CFG ABS_CURRENT_MAX_MA
 #endif
 
 #ifndef OBS_ANGLE_OFFSET
@@ -124,98 +117,8 @@ static const ebics_settings_t settings_default = {
 #endif
 	.melody_pct = MELODY_PCT,
 	.assist_pct = {ASSIST_PCT_1, ASSIST_PCT_2, ASSIST_PCT_3, ASSIST_PCT_4, ASSIST_PCT_5},
-	.abs_current_max_ma = ABS_CURRENT_MAX_CFG,
+	.abs_current_max_ma = PHASE_TRIP_MA,
 };
-
-extern int16_t i16_oc_limit;
-
-volatile int32_t i32_owner_abs_ma = ABS_CURRENT_SAFE_MA;
-volatile int32_t i32_lim_phase_units = 1;
-volatile int32_t i32_lim_battery_ma = ABS_CURRENT_SAFE_MA;
-volatile int32_t i32_lim_abs_ma = ABS_CURRENT_SAFE_MA;
-
-int32_t abs_current_board_max_ma(void)
-{
-	int32_t cal = (int32_t)(CAL_I >> 8);
-	int32_t board = ABS_CURRENT_MAX_CFG;
-	if (cal < 1) cal = 1;
-#ifdef ION_HALL_BOARD
-	// Profile ceiling of this board: 973 counts.
-	if (board > 973 * cal) board = 973 * cal;
-#endif
-	if (board > ABS_CURRENT_MAX_CFG) board = ABS_CURRENT_MAX_CFG;
-	if (board < ABS_CURRENT_MIN_MA) board = ABS_CURRENT_MIN_MA;
-	return board;
-}
-
-// 0 = unset. Out of range falls back to the safe default, then to the board maximum.
-int32_t abs_current_sanitize_owner(int32_t stored_ma)
-{
-	int32_t board = abs_current_board_max_ma();
-	if (stored_ma == 0) return board;
-	if (stored_ma < ABS_CURRENT_MIN_MA || stored_ma > ABS_CURRENT_MAX_MA) stored_ma = ABS_CURRENT_SAFE_MA;
-	if (stored_ma > board) stored_ma = board;
-	if (stored_ma < ABS_CURRENT_MIN_MA) stored_ma = ABS_CURRENT_MIN_MA;
-	return stored_ma;
-}
-
-int32_t abs_current_effective_ma(int32_t stored_ma, int32_t owner_ma)
-{
-	int32_t v;
-	if (owner_ma < ABS_CURRENT_MIN_MA) owner_ma = abs_current_sanitize_owner(owner_ma);
-	if (stored_ma == 0) v = owner_ma;
-	else if (stored_ma < ABS_CURRENT_MIN_MA || stored_ma > ABS_CURRENT_MAX_MA) v = ABS_CURRENT_SAFE_MA;
-	else v = stored_ma;
-	if (v > owner_ma) v = owner_ma;
-	if (v < ABS_CURRENT_MIN_MA) v = ABS_CURRENT_MIN_MA;
-	return v;
-}
-
-// Display may leave the field unset (0) or lower it. It may not raise it above the owner ceiling.
-uint8_t abs_current_display_ok(int32_t stored_ma)
-{
-	if (stored_ma == 0) return 1;
-	if (stored_ma < ABS_CURRENT_MIN_MA || stored_ma > ABS_CURRENT_MAX_MA) return 0;
-	if (stored_ma > i32_owner_abs_ma) return 0;
-	return 1;
-}
-
-void current_limits_apply(void)
-{
-	int32_t cal = (int32_t)(CAL_I >> 8);
-	int32_t abs_ma, abs_phase, phase, bat, trip;
-	if (cal < 1) cal = 1;
-	abs_ma = abs_current_effective_ma(RS.abs_current_max_ma, i32_owner_abs_ma);
-	abs_phase = abs_ma / cal;                 // floor: phase counts * mA/count never exceeds the mA ceiling
-	if (abs_phase < 1) abs_phase = 1;
-#ifdef ION_HALL_BOARD
-	if (abs_phase > 973) abs_phase = 973;
-#endif
-	phase = RS.ph_current_max;
-	if (phase > abs_phase) phase = abs_phase;
-	if (phase < 1) phase = 1;
-	bat = RS.battery_current_max;
-	if (bat > abs_ma) bat = abs_ma;
-	if (bat < 0) bat = 0;
-	i32_lim_abs_ma = abs_ma;
-	i32_lim_phase_units = phase;
-	i32_lim_battery_ma = bat;
-
-	trip = (phase * 3) / 2;
-	if (trip < 500) trip = 500;
-	// A low ceiling must still trip near that ceiling. The historical floor of 500 counts
-	// stays when the effective phase limit is high enough for the usual 1.5x margin.
-	if (trip > phase * 2) {
-		trip = (phase * 3) / 2;
-		if (trip < phase + 20) trip = phase + 20;
-	}
-#ifdef ION_HALL_BOARD
-	if (trip > 989) trip = 989;
-#else
-	if (trip > 1950) trip = 1950;
-#endif
-	i16_oc_limit = (int16_t)trip;
-}
 
 uint32_t settings_crc32(const uint8_t *data, uint32_t len)
 {
@@ -278,14 +181,10 @@ void settings_load(void)
 	const ebics_settings_t *f = (const ebics_settings_t *) EBICS_SETTINGS_ADDR;
 	RS = settings_default;
 	ui8_settings_source = 0;
-	// Owner ceiling comes from the flashed block or config.h, never from a later display hand-off.
-	{
-		const ebics_settings_t *flash = (const ebics_settings_t *) EBICS_SETTINGS_ADDR;
-		int32_t owner_stored = settings_default.abs_current_max_ma;
-		if (flash->magic == EBICS_SETTINGS_MAGIC && settings_check(flash))
-			owner_stored = flash->abs_current_max_ma;
-		i32_owner_abs_ma = abs_current_sanitize_owner(owner_stored);
-	}
+	if (settings_check(f) && f->abs_current_max_ma)
+		i32_owner_abs_ma = f->abs_current_max_ma;
+	else
+		i32_owner_abs_ma = RS.abs_current_max_ma;
 #if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
 	// a block the IONRISE display handed over through a software reset (RAM kept): used once, a power cycle
 	// falls back to the flash block (the display pushes its profile again)
@@ -295,9 +194,6 @@ void settings_load(void)
 				settings_check((const ebics_settings_t *) ion_handoff.block)) {
 			memcpy(&RS, ion_handoff.block, sizeof(RS));
 			ui8_settings_source = 3;
-			if (RS.abs_current_max_ma != 0 && !abs_current_display_ok(RS.abs_current_max_ma))
-				RS.abs_current_max_ma = i32_owner_abs_ma;
-			current_limits_apply();
 			return;
 		}
 	}
@@ -308,10 +204,6 @@ void settings_load(void)
 		ui8_settings_source = 1;
 	}
 	else ui8_settings_source = 2;
-	if (RS.abs_current_max_ma != 0 &&
-			(RS.abs_current_max_ma < ABS_CURRENT_MIN_MA || RS.abs_current_max_ma > ABS_CURRENT_MAX_MA))
-		RS.abs_current_max_ma = ABS_CURRENT_SAFE_MA;
-	current_limits_apply();
 }
 
 // assist level of the display (1..5, higher = level 5) -> 0..255 share of the phase current (RS.assist_pct).
@@ -325,4 +217,24 @@ uint8_t assist_from_level(uint8_t ui8_level)
 	if (!p) p = ui8_level * 20U;
 	if (p > 100) p = 100;
 	return (uint8_t) ((p * 255U) / 100U);
+}
+
+extern int16_t i16_oc_limit;
+volatile int32_t i32_owner_abs_ma = 37582;
+uint8_t abs_current_display_ok(int32_t stored_ma, int32_t phase_limit_units) {
+	int32_t cal = (int32_t)(CAL_I >> 8);
+	if (!stored_ma) return 1;
+	return stored_ma <= i32_owner_abs_ma && stored_ma >= phase_limit_units * cal;
+}
+void current_limits_apply(void) {
+	int32_t cal = (int32_t)(CAL_I >> 8);
+	int32_t ma = RS.abs_current_max_ma ? RS.abs_current_max_ma : i32_owner_abs_ma;
+	int32_t counts = ma / cal;
+#ifdef ION_HALL_BOARD
+	if (counts > 989) counts = 989;
+#else
+	if (counts > 1950) counts = 1950;
+#endif
+	if (counts < RS.ph_current_max) counts = RS.ph_current_max;
+	i16_oc_limit = (int16_t)counts;
 }

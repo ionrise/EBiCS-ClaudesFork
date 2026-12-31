@@ -113,8 +113,9 @@ const EB = (() => {
     const g = I(s, "gear_ratio"); if (g < 1 || g > 1000) p.push("'Pole pairs x gear ratio' must be 1..1000.");
     if (D(s, "phase_current_a") <= 0) p.push("Motor current must be above 0.");
     if (D(s, "battery_current_a") <= 0 || D(s, "battery_current_a") > 60) p.push("Battery current must be 0..60 A.");
-    const absA = has(s, "abs_current_a") ? D(s, "abs_current_a") : 30;
-    if (absA < 5 || absA > 60) p.push("Absolute max current must be 5..60 A.");
+    const absA = has(s, "abs_current_a") ? D(s, "abs_current_a") : 48;
+    if (absA < 1 || absA > 110) p.push("Max phase current (trip) must be 1..110 A.");
+    if (D(s, "phase_current_a") > absA) p.push("Max phase current (trip) must be at least the motor current max.");
     return p;
   }
 
@@ -175,9 +176,9 @@ const EB = (() => {
     let f = 0; FLAGS.forEach((k, i) => { if (flags[k]) f |= (1 << i); });
     dv.setUint32(0, 0xEB1C5E77, true); dv.setUint16(4, 1, true); dv.setUint16(6, 256, true); dv.setUint32(8, f >>> 0, true);
     NAMES.forEach((k, i) => dv.setInt32(12 + 4 * i, v[k], true));
-    let absMa = pyRound((has(s, "abs_current_a") ? D(s, "abs_current_a") : 30) * 1000);
-    if (absMa < 5000) absMa = 5000;
-    if (absMa > 60000) absMa = 60000;
+    let absMa = pyRound((has(s, "abs_current_a") ? D(s, "abs_current_a") : 48) * 1000);
+    if (absMa < 1000) absMa = 1000;
+    if (absMa > 110000) absMa = 110000;
     dv.setInt32(200, absMa, true);
     dv.setUint32(252, crc32(b.subarray(0, 252)), true);
     return b;

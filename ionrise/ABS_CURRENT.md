@@ -1,43 +1,63 @@
-# Absolute maximum current
+# Max phase current (trip)
 
-The controller has one owner-set ceiling, **absolute max current**, stored in the EBiCS settings block and enforced in the FOC current loop. It caps phase current and battery current, including regen. Configured limits, assist levels, throttle, walk assist, field weakening and display requests cannot raise the effective current above it.
+This is the one hard phase-current protection. It is the overcurrent **trip** threshold, not a second clamp on top of the old 1.5× trip.
 
-## Settings block (layout 0x01, version 1, 256 bytes, little endian)
+This follows VESC Absolute Maximum Current. The motor-current and battery-current limits regulate. This setting is the fault threshold: the first measured phase-current sample above it switches PWM off and sets the overcurrent fault. VESC does the same with the instantaneous current, not a multi-cycle debounce. The existing release rules stay: the request must be released before PWM can start again, and repeated trips stay off until restart. The IONRISE Hall board still trips immediately if an ADC reading hits the rail guard. This setting does not clamp the current request and does not cap battery current.
 
-| Offset | Type | Field | Unit |
-|---|---|---|---|
-| 200 | int32 | `abs_current_max_ma` | mA |
-| 252 | uint32 | CRC-32 of bytes 0..251 | |
+## Settings block
 
-The layout id and version stay 1. Bytes 204..251 remain reserved and must be written as 0 by a tool that rebuilds the block. A display that copies the block and edits known fields must preserve bytes 200..203.
+Layout `0x01`, version `1`, 256 bytes, little endian. The field stays at the same offset.
+
+| Offset | Type | Field |
+|---|---|---|
+| 200 | int32 | `abs_current_max_ma`, max phase current trip in mA |
+| 252 | uint32 | CRC-32 of bytes 0..251 |
 
 | Stored value | Meaning |
 |---|---|
-| 0 | Unset. Old blocks and displays that leave reserved bytes at 0. Effective ceiling = owner ceiling. |
-| 5000..60000 | Absolute max current in mA (5.0 A .. 60.0 A). |
-| any other value | Corrupt. Firmware uses the safe default **20000 mA**. |
+| 0 | Unset. Old blocks. Firmware uses the 48 A default, capped to the board maximum. |
+| otherwise | Trip threshold in mA. |
+| above the board count cap | Firmware limits the applied trip to the board count cap. The setup app refuses to write a value above that cap. |
 
-CRC-32 at offset 252 covers bytes 0..251, so a change at offset 200 changes the CRC. IONRISE frames still use CRC-16/CCITT-FALSE over the frame; there is no new command and no change to TELEMETRY length.
+The trip must be at least the configured phase current limit. A lower trip would switch PWM off during normal riding, so the setup app and `SET_APPLY` refuse it.
 
-Phase current uses the board scale `CAL_I >> 8` mA per count (38 on the IONRISE Hall board). The phase ceiling in counts is `abs_ma / (CAL_I >> 8)`, rounded down, so the phase ceiling never exceeds the mA value.
+## Bounds
 
-## Owner ceiling and the display
+| Board | Measurable cap | Why |
+|---|---|---|
+| IONRISE Hall | 989 counts | Lowest accepted phase offset is 1006 counts, rail guard is 17 counts, so 1006 − 17 = 989. At 38 mA/count that is 37.582 A. |
+| Other Lishui builds | 1950 counts | Existing ADC-range cap in this firmware. At 38 mA/count that is 74.100 A. |
+| Both | also ≤ 110 A | MOSFET rating given by the owner. |
 
-The **owner ceiling** is the absolute max current loaded at boot from the flashed settings block, or from `ABS_CURRENT_MAX_MA` in `config.h` when the block is empty. A display hand-off does not replace the owner ceiling.
+The ampere cap is `min(count_cap × CAL_I, 110 A)`. At the default 38 mA/count, 110 A is 2895 counts, above both ADC caps, so the ADC is the limit.
 
-IONRISE access, same as every other setting:
+Default requested by the owner: **48 A**. On other Lishui builds 48 A is inside the 74.1 A cap. On the IONRISE Hall board 48 A is not measurable, so the default and the maximum are 37.582 A.
 
-- Read: `SET_READ` (`0x20`), space 0 = active block, offset **200**, count **4**. The int32 is little endian, unit mA.
-- Write: `SET_WRITE` (`0x21`) offset **200**, 4 data bytes, then `SET_APPLY` (`0x22`).
-- The display must recompute the block CRC-32 at offset 252 before APPLY.
+## Display
 
-Rule: the display may leave the field at 0, or set a value from 5000 mA up to the owner ceiling. `SET_APPLY` answers `RANGE` (`0x02`) and changes nothing if the value is outside 5000..60000, or above the owner ceiling. The display must never raise the effective limit above the value set in the setup app.
+IONRISE, same block:
 
-A display that does not know this field stays compatible: it reads and writes the same 256-byte block. If it preserves offset 200, the ceiling stays. If it writes 0, the controller treats the field as unset and keeps the owner ceiling.
+- Read: `SET_READ` `0x20`, space 0 or 1, offset **200**, count **4**. int32 little endian, mA.
+- Write: `SET_WRITE` `0x21` offset **200**, then `SET_APPLY` `0x22`. Recompute CRC-32 at offset 252 first. Changing byte 200 changes that CRC. Frame CRC-16 is unchanged. TELEMETRY is unchanged.
 
-## Safety behaviour
+The owner value is the trip loaded at boot from a valid flashed block, or `PHASE_TRIP_MA` in `config.h`. The display may leave the field at 0, or set a value from the configured phase current limit up to the owner value. `SET_APPLY` returns `RANGE` (`0x02`) if the display raises the trip above the owner value, or sets it below the phase current limit in the same block. The applied trip is then limited to the board count cap.
 
-- The FOC ISR clamps Iq and Id to the effective phase ceiling, and caps the battery/regen current used to limit Iq.
-- The main loop also clamps the current request, so a display, throttle or assist level cannot park a higher request in the ramp.
-- Measured phase current above the trip level for 4 FOC cycles switches PWM off. The trip stays 1.5× the effective phase limit, with the existing board caps (1950 counts, or 989 on the IONRISE Hall board). If that historical 500-count floor would sit above twice a low ceiling, the trip follows the ceiling instead.
-- Exceeding the ceiling in normal control is a clamp. A measured overcurrent is still a trip, with the existing release rules.
+A display that does not know the field stays compatible if it preserves bytes 200..203. A written 0 is treated as unset.
+
+## Extending the ADC range
+
+The short side of the measurement is set by the zero-current offset, not by the 12-bit converter. On the IONRISE Hall board that offset is about 1012 counts, so negative phase current reaches the rail near 38 A. Positive current has far more counts available, but the trip uses the absolute phase current, so the short side is the limit.
+
+Firmware cannot invent counts the amplifier never produces. The 17-count rail guard only keeps the trip away from a saturated reading. Removing it recovers well under 1 A.
+
+The range grows if the analog bias moves toward mid-scale, about 2048 counts. The firmware already subtracts the measured offset, so it would follow that bias. With the same 38 mA/count, mid-scale gives about 77 A on both polarities. Reaching 110 A after that needs a smaller shunt or a lower amplifier gain, about 54 mA/count, which makes each count coarser. Changing `CAL_I` alone only relabels the same counts.
+
+## Measuring range and assumptions
+
+The firmware measures phase current in ADC counts after subtracting the measured zero-current offset. `CAL_I` is `38LL<<8`, so 1 count = 38 mA. The setup app labels this “Depends on the shunt resistor.”
+
+The repository does **not** contain the shunt resistance, the current-sense amplifier gain, or a named ADC reference voltage. Those cannot be separated from `CAL_I`. The trip bound is therefore taken from the ADC count limits already used by this firmware, converted with `CAL_I`.
+
+STM32F103 ADC readings are 12-bit, 0..4095. The IONRISE Hall path rejects a raw sample within 17 counts of either rail. Phase offsets on that board are accepted from 1006 to 3089. The short polarity is the negative side, about 1011 counts in the board notes, and 989 counts at the lowest accepted offset. That is why 48 A and 110 A cannot be measured on that board.
+
+Other Lishui builds keep the previous 1950-count trip cap. The firmware comments mention raw offset readings near 1024 and near 2048 depending on whether the injected offset has been applied. The 1950 cap is the existing margin used by this firmware, not a newly measured shunt calculation.

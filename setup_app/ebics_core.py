@@ -173,10 +173,10 @@ FIELDS = [
      "Maximum motor phase current = motor power. Start low (10-15 A) and increase slowly."),
     ("battery_current_a", "Battery current max", "float", 15.0, "basic", "A",
      "Maximum current taken from the battery. Must not exceed what your battery/BMS allows."),
-    ("abs_current_a", "Absolute max current", "float", 30.0, "basic", "A",
-     "Hard ceiling above every other current limit: phase, battery, regen and anything a display requests. "
-     "The controller clamps the current loop to this value and trips if the measured phase current stays above it. "
-     "5 to 60 A. A display may lower it, never raise it above this setup value."),
+    ("abs_current_a", "Max phase current (trip)", "float", 48.0, "basic", "A",
+     "Phase overcurrent trip. If the measured phase current stays above this value for 4 control cycles, PWM switches off. "
+     "Must be at least the motor current max, and not above the current the board can measure. Default 48 A. "
+     "A display may lower it, never raise it above this setup value."),
     ("pas_magnets", "Pedal sensor magnets", "int", 12, "basic", "",
      "Number of magnets/pulses per crank turn of the pedal (PAS) sensor. Usually 12 or 32."),
     ("torque_sensor", "Torque sensor", "bool", False, "basic", "",
@@ -378,6 +378,13 @@ def battery_mv(s):
     return cutoff, full, bars
 
 
+def phase_trip_max_a(s):
+    """Highest trip the ADC can measure on this board, and not above the 110 A MOSFET rating."""
+    cal = cal_i_ma(s.get("cal_i", "38LL<<8"))
+    counts = 989 if s.get("display") == "IONRISE" and not s.get("sensorless") else 1950
+    return min(110.0, counts * cal / 1000.0)
+
+
 def check_settings(s):
     """List of problems that would make a bad firmware, empty if fine."""
     p = []
@@ -396,17 +403,14 @@ def check_settings(s):
     if idx and not (s.get("speed_on_wire") or s.get("temp_on_wire")):
         p.append("Speed/temperature wire is selected but neither speed nor temperature is ticked.")
     try:
-        abs_a = float(s.get("abs_current_a", 30.0) or 30.0)
+        abs_a = float(s.get("abs_current_a", 48.0) or 48.0)
     except (TypeError, ValueError):
         abs_a = -1
-    if not 5.0 <= abs_a <= 60.0:
-        p.append("Absolute max current must be 5 ... 60 A.")
+    trip_max = phase_trip_max_a(s)
+    if not 1.0 <= abs_a <= trip_max:
+        p.append(f"Max phase current (trip) must be 1 ... {trip_max:.1f} A on this board.")
     if float(s.get("phase_current_a", 0) or 0) > abs_a:
-        p.append("Motor current max must not exceed the absolute max current.")
-    if float(s.get("battery_current_a", 0) or 0) > abs_a:
-        p.append("Battery current max must not exceed the absolute max current.")
-    if float(s.get("regen_current_a", 0) or 0) > abs_a or float(s.get("regen_max_a", 0) or 0) > abs_a:
-        p.append("Regen current must not exceed the absolute max current.")
+        p.append("Max phase current (trip) must be at least the motor current max, or normal riding would trip.")
     if not 0 <= float(s.get("fw_current_a", 0) or 0) <= float(s.get("phase_current_a", 0) or 0):
         p.append("Field weakening current must be 0 ... the phase current.")
     if float(s.get("fw_battery_a", 0) or 0) < 0:
@@ -478,7 +482,7 @@ def generate_config_h(s):
     d("WHEEL_CIRCUMFERENCE", wheel_circumference(s)); d("GEAR_RATIO", max(1, int(s["gear_ratio"])))
     d("SPEEDLIMIT", s["speed_limit"]); d("PULSES_PER_REVOLUTION", max(1, int(s["pulses_per_rev"])))
     d("PH_CURRENT_MAX", units(s["phase_current_a"])); d("BATTERYCURRENT_MAX", ma(s["battery_current_a"]))
-    d("ABS_CURRENT_MAX_MA", ma(s.get("abs_current_a", 30.0)))
+    d("PHASE_TRIP_MA", ma(s.get("abs_current_a", 48.0)))
     d("REGEN_CURRENT", units(s["regen_current_a"])); d("REGEN_CURRENT_MAX", ma(s["regen_max_a"]))
     d("VOLTAGE_MIN", int(cutoff / cal_v)); d("VOLTAGE_MAX", int(vmax / cal_v)); d("SPEC_ANGLE", s["spec_angle"])
     d("CURRENT_RAMP_MS", max(0, min(10000, int(s.get("current_ramp_ms", 300)))))
@@ -612,8 +616,8 @@ def settings_block(s):
     if manual_pi(s):
         body = body[:188] + struct.pack("<ii", int(s["p_iq"]), int(s["i_iq"]))
     body += struct.pack("<I", int(s.get("fw_erpm", 0)))
-    abs_ma = max(5000, min(60000, int(round(float(s.get("abs_current_a", 30.0)) * 1000))))
-    body += struct.pack("<i", abs_ma)  # offset 200, absolute max current in mA
+    abs_ma = int(round(float(s.get("abs_current_a", 48.0)) * 1000))
+    body += struct.pack("<i", abs_ma)  # offset 200, max phase current trip in mA
     body += bytes(SETTINGS_BLOCK_SIZE - 4 - len(body))
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 
@@ -638,6 +642,9 @@ def build_firmware(settings, log=print, root=None):
             return False
         number = int(version[1], 16)
         log(f"IONRISE Hall {number >> 8}.{number & 255} bench build, FW disabled, torque taper to 10800 eRPM")
+        # 48 A is above this board's measurable phase current. The default becomes the measurable maximum.
+        if float(settings.get("abs_current_a", 48.0) or 48.0) > phase_trip_max_a(settings):
+            settings = dict(settings, abs_current_a=round(phase_trip_max_a(settings), 3))
         if check_settings(settings):
             log("ERROR: " + " / ".join(check_settings(settings)))
             return False
