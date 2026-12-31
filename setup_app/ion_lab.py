@@ -90,7 +90,7 @@ def acquire(st, cmd, decim, cal):
     for name, length in keys.items():
         a, n = sy.get(name, (0,0))
         if n != length or not 0x20000000 <= a <= 0x20002800-n:
-            raise ValueError("Missing scope or last_flashed.elf")
+            return "Oscilloscope is not in this firmware", decim, None, []
     verify(st, core.FLASHED_ELF)
     hybrid = "ui8_hyb_dbg" in sy
     def read(names):

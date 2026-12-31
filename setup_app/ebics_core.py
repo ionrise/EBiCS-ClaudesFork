@@ -250,7 +250,8 @@ FIELDS = [
     ("melody_pct", "Startup melody volume", "int", 50, "advanced", "%",
      "The motor plays the ionrise melody at power-up (~1 s, the wheel doesn't move) and checks the 3 motor phases: "
      "an open phase wire or a dead MOSFET is reported and the motor stays off. Peak current in % of the phase "
-     "current, 0 = off (no phase test then). Interrupted by the brake or by turning the wheel."),
+     "current, 0 = off (no phase test then). Interrupted by the brake or by turning the wheel. "
+     "The IONRISE Hall firmware leaves the melody out and still runs the phase test."),
     ("linear_regen", "Proportional regen on AD2", "bool", False, "advanced", "", "Analog brake sensor on AD2."),
     ("voltage_ramp_v", "Soft voltage ramp width", "float", 1.0, "advanced", "V",
      "Current is reduced smoothly within this voltage above the cutoff (motor) and below the full charge voltage (regen)."),
@@ -969,7 +970,8 @@ def hall_directions_deg(snap):
 
 def phase_fault_text(fault, s):
     """Live view text for ui8_phase_fault (phase test of the startup melody)."""
-    if not int(s.get("melody_pct", 50) or 0):
+    hall = s.get("display") == "IONRISE" and not s.get("sensorless")
+    if not hall and not int(s.get("melody_pct", 50) or 0):
         return "not tested (melody off)"
     if not fault:
         return "OK"

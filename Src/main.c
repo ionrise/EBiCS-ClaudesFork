@@ -416,7 +416,11 @@ uint32_t isqrt32(uint32_t x);
 static void set_inj_channel(char state);
 void get_standstill_position();
 void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta);
+#if ION_STARTUP_MELODY
 static void play_melody(void);
+#else
+static void phase_test(void);
+#endif
 static void display_uart_restart(void);
 extern volatile uint8_t ui8_uart_error;
 uint8_t pid_measure_rl(void);
@@ -1041,7 +1045,11 @@ int main(void)
 
 	get_standstill_position();
 
+#if ION_STARTUP_MELODY
 	play_melody();
+#else
+	phase_test();
+#endif
 
 	//	init_watchdog();
 
@@ -3214,6 +3222,8 @@ detect_end:
 	// of it each. An open phase wire or a dead MOSFET is found before the ride: ui8_phase_fault, motor blocked.
 	// The voltage is adjusted so the peak current is melody_pct of the phase current (the coil impedance rises
 	// with the frequency). Brake, wheel movement or an overcurrent trip end it.
+	// ION_STARTUP_MELODY 0 keeps the same phase check on a short 1 kHz pulse per axis and drops the notes.
+#if ION_STARTUP_MELODY
 	static const uint8_t ui8_melody[][3] = { // note Hz/16 (0 = pause), length in 5 ms, volume in 1/8
 		{49, 20, 8}, {0, 6, 0}, {65, 20, 8}, {0, 6, 0}, {82, 68, 8}, {0, 14, 0}, {98, 14, 5}, {0, 5, 0}, {131, 60, 6}};
 
@@ -3285,6 +3295,67 @@ detect_end:
 			ui8_oc_trips = 255;
 		}
 	}
+#else
+	// Same open-phase check as the melody, without the notes. One 1 kHz pulse on each axis.
+	static void phase_test(void) {
+		static const int16_t i16_axis[3][2] = {{1024, 0}, {-512, 887}, {-512, -887}};
+		int32_t i32_target = RS.ph_current_max / 2;
+		int32_t i32_amp = 150;
+		uint32_t ui32_halls = ui32_hall_events;
+		uint8_t ui8_axis, k, ui8_faults = 0;
+		if (i32_target < 40) i32_target = 40;
+		i16_tone_amp = 0;
+		ui8_tone_on = 1;
+		SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		ui32_tone_step = 1000UL * 272196UL;
+		for (ui8_axis = 0; ui8_axis < 3; ui8_axis++) {
+			uint16_t ui16_max[3] = {0, 0, 0};
+			uint16_t t;
+			i16_tone_ca = i16_axis[ui8_axis][0];
+			i16_tone_sa = i16_axis[ui8_axis][1];
+			for (t = 0; t < 40; t++) {
+				int32_t i32_env = 256;
+				if (t < 5) i32_env = t * 51;
+				if (40 - t < 8) i32_env = (40 - t) * 32;
+				if (i32_amp > 1800) i32_amp = 1800;
+				i16_tone_amp = (int16_t) ((i32_amp * i32_env) >> 8);
+				HAL_Delay(1);
+				HAL_IWDG_Refresh(&hiwdg);
+				if ((t & 3) == 3 && i32_env == 256) {
+					uint16_t ui16_p = 0;
+					for (k = 0; k < 3; k++) {
+						if (ui16_tone_peak[k] > ui16_p) ui16_p = ui16_tone_peak[k];
+						if (ui16_tone_peak[k] > ui16_max[k]) ui16_max[k] = ui16_tone_peak[k];
+						ui16_tone_peak[k] = 0;
+					}
+					if (ui16_p < i32_target) i32_amp += (i32_amp >> 3) + 1;
+					else i32_amp -= i32_amp >> 3;
+				}
+				if (!HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin) || ui32_hall_events != ui32_halls || ui8_overcurrent) {
+					ui8_faults = 0;
+					goto phase_end;
+				}
+			}
+			{
+				uint16_t ui16_hi = 0, ui16_lo = 65535;
+				for (k = 0; k < 3; k++) {
+					if (ui16_max[k] > ui16_hi) ui16_hi = ui16_max[k];
+					if (ui16_max[k] < ui16_lo) ui16_lo = ui16_max[k];
+				}
+				if (ui16_hi < 20 || ui16_lo * 4 < ui16_hi) ui8_faults |= 1 << ui8_axis;
+			}
+		}
+	phase_end:
+		ui8_tone_on = 0;
+		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		HAL_Delay(2);
+		ui8_phase_fault = ui8_faults;
+		if (ui8_faults) {
+			ui8_overcurrent = 1;
+			ui8_oc_trips = 255;
+		}
+	}
+#endif
 
 	// ---- motor parameter identification: a temporary firmware of the setup apps (sensorless motors) ----
 	// The app flashes this build, writes ui8_setup_cmd = 2, reads the results, saves them in the settings and

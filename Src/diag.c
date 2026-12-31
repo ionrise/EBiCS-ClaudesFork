@@ -13,7 +13,10 @@
 
 __attribute__((used, section(".noinit"))) diag_log_t diag_log;
 __attribute__((used)) diag_max_t diag_max;
+#if ION_DIAG_POLL
 __attribute__((used)) volatile uint16_t ui16_stack_used = 0;
+#endif
+#if ION_SCOPE
 #ifdef ION_HALL_BOARD
 __attribute__((used,section(".noinit"))) int16_t i16_scope[SCOPE_N][4];
 #else
@@ -36,10 +39,13 @@ __attribute__((used)) volatile uint16_t ui16_scope_pos = 0;
 
 static uint16_t ui16_scope_post;          // samples still to take after the trigger
 static uint8_t ui8_scope_div;
+#endif
 
+#if ION_DIAG_POLL
 #define STACK_FILL 0x5A5A5A5AUL
 extern uint32_t _end;                     // linker: start of the heap / stack area
 extern uint32_t _estack;                  // linker: end of RAM
+#endif
 
 void diag_init(uint8_t reset_cause)
 {
@@ -56,6 +62,7 @@ void diag_init(uint8_t reset_cause)
 	diag_max.mv_min = 0xFFFFFFFFUL;
 	diag_max.motor_temp_max = -128;
 	diag_max.ctrl_temp_max = -128;
+#if ION_SCOPE
 #ifdef ION_HALL_BOARD
 	// Keep the unsynchronised ring and its write cursor through watchdog resets.
 	// Do not label it as a triggered trace with a fictitious trigger at index 64.
@@ -63,6 +70,7 @@ void diag_init(uint8_t reset_cause)
 	else { ui16_scope_pos = 0; ui8_scope_state = SCOPE_ARMED; }
 #else
 	ui8_scope_state = SCOPE_ARMED;                             // the first fault of the ride is captured
+#endif
 #endif
 }
 
@@ -81,6 +89,7 @@ void diag_event(uint8_t code, int16_t value)
 	__enable_irq();
 }
 
+#if ION_DIAG_POLL
 // fill the free RAM between the heap start and the current stack with a pattern; diag_poll() looks how far
 // down the stack has overwritten it
 void diag_stack_paint(void)
@@ -97,7 +106,9 @@ static void stack_check(void)
 	if (used > ui16_stack_used) ui16_stack_used = (uint16_t) used;
 	diag_max.stack_used = ui16_stack_used;
 }
+#endif
 
+#if ION_SCOPE
 void scope_trigger(uint8_t cause)
 {
 	if (ui8_scope_state != SCOPE_ARMED) return;
@@ -116,10 +127,11 @@ void scope_sample(int16_t a, int16_t b, int16_t c, int16_t d)
 	ui16_scope_pos = (ui16_scope_pos + 1) & (SCOPE_N - 1);
 	if (ui8_scope_state == SCOPE_TRIGGERED && !--ui16_scope_post) ui8_scope_state = SCOPE_DONE;
 }
+#endif
 
 void diag_poll(void)
 {
-	static uint32_t ui32_last_check;
+#if ION_SCOPE
 	uint8_t cmd = ui8_scope_cmd;
 	if (cmd) {
 		ui8_scope_cmd = 0;
@@ -127,8 +139,12 @@ void diag_poll(void)
 		else if (cmd == 2) scope_trigger(0xFF);
 		else if (cmd == 3) ui8_scope_state = SCOPE_OFF;
 	}
+#endif
+#if ION_DIAG_POLL
+	static uint32_t ui32_last_check;
 	if (HAL_GetTick() - ui32_last_check >= 1000) {
 		ui32_last_check = HAL_GetTick();
 		stack_check();
 	}
+#endif
 }

@@ -149,7 +149,8 @@ const fields = <Field>[
   Field('melody_pct', 'Startup melody volume', FieldKind.integer, 50, 'advanced', unit: '%',
       help: 'The motor plays the ionrise melody at power-up (~1 s, the wheel does not move) and checks the 3 motor '
           'phases: an open phase wire or a dead MOSFET is reported and the motor stays off. Peak current in % of the '
-          'phase current, 0 = off (no phase test then). Interrupted by the brake or by turning the wheel.'),
+          'phase current, 0 = off (no phase test then). Interrupted by the brake or by turning the wheel. '
+          'The IONRISE Hall firmware leaves the melody out and still runs the phase test.'),
   Field('linear_regen', 'Proportional regen on AD2', FieldKind.boolean, false, 'advanced', help: 'Analog brake sensor on AD2.'),
   Field('voltage_ramp_v', 'Soft voltage ramp width', FieldKind.decimal, 1.0, 'advanced',
       unit: 'V', help: 'Current is reduced smoothly within this voltage above the cutoff and below full charge.'),

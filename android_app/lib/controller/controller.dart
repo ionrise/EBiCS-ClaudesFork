@@ -337,7 +337,8 @@ class Controller extends ChangeNotifier {
 
 /// Live view text for ui8_phase_fault (phase test of the startup melody), like ebics_core.phase_fault_text.
 String phaseFaultText(int fault, BikeSettings s) {
-  if (s.i('melody_pct') == 0) return 'not tested (melody off)';
+  final hall = s.display == 'IONRISE' && !s.sensorless;
+  if (!hall && s.i('melody_pct') == 0) return 'not tested (melody off)';
   if (fault == 0) return 'OK';
   final axes = [for (var i = 0; i < 3; i++) if (fault & (1 << i) != 0) 'ABC'[i]].join('/');
   return 'FAULT axis $axes - check phase wires / MOSFETs';

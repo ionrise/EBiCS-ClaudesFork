@@ -167,6 +167,7 @@ offers to install them). Not tested on a real KT controller yet: test with the w
   calibration is needed. Every note uses the next phase axis (A, B, C) and the phase currents are checked: an
   open phase wire or a dead MOSFET is reported (live view "Motor phases") and the motor stays off until the
   next power-up. Lishui: setting "Startup melody volume" (% of the phase current, 0 = off, default 50).
+  The IONRISE Hall build leaves the melody out (`ION_STARTUP_MELODY`, default 0) and still runs the phase test.
   Kunteng: "Startup melody + phase test" on/off (half of the phase current limit, max 7 A). The brake or
   turning the wheel stops it.
 - **Hall calibration starts backwards** (Lishui: backwards as set by "Reverse motor direction"): a geared hub's

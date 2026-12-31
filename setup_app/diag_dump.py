@@ -43,9 +43,14 @@ def main():
     a = ap.parse_args()
 
     syms = core.read_symbols(a.elf)
-    need = ["diag_log", "diag_max", "ui16_stack_used", "i16_scope", "ui8_scope_state", "ui8_scope_cmd",
-            "ui8_scope_decim", "ui8_scope_cause", "ui16_scope_pos", "ui8_limit_flags", "ui8_throttle_fault",
-            "ui8_int_temp_calibrated"]
+    scope_syms = ["i16_scope", "ui8_scope_state", "ui8_scope_cmd", "ui8_scope_decim", "ui8_scope_cause", "ui16_scope_pos"]
+    have_scope = all(n in syms for n in scope_syms)
+    have_stack = "ui16_stack_used" in syms
+    need = ["diag_log", "diag_max", "ui8_limit_flags", "ui8_throttle_fault", "ui8_int_temp_calibrated"]
+    if have_stack:
+        need.append("ui16_stack_used")
+    if have_scope:
+        need += [n for n in scope_syms if n != "i16_scope" and n != "ui8_scope_cmd"]
     missing = [n for n in need if n not in syms]
     if missing:
         sys.exit("firmware without diagnostics or wrong ELF (missing: " + ", ".join(missing) + ")")
@@ -67,14 +72,17 @@ def main():
         if not st.write8(syms[name][0], value):
             sys.exit(f"cannot write {name}: {st.last_error}")
 
-    if a.decim is not None:
-        if not 1 <= a.decim <= 255:
-            ap.error("--decim must be 1..255")
-        write("ui8_scope_decim", a.decim)
-    if a.arm or a.decim:
-        write("ui8_scope_cmd", 1)
-    if a.trigger:
-        write("ui8_scope_cmd", 2)
+    if have_scope:
+        if a.decim is not None:
+            if not 1 <= a.decim <= 255:
+                ap.error("--decim must be 1..255")
+            write("ui8_scope_decim", a.decim)
+        if a.arm or a.decim:
+            write("ui8_scope_cmd", 1)
+        if a.trigger:
+            write("ui8_scope_cmd", 2)
+    elif a.arm or a.trigger or a.decim is not None:
+        print("scope: not in this firmware")
 
     regions = [syms[n][:2] for n in need if n not in ("i16_scope", "ui8_scope_cmd")]
     mem = st.read(regions)
@@ -136,8 +144,11 @@ def main():
     print(f"since power-up: battery {mx[0] / 1000:.1f} A, regen {mx[1] / 1000:.1f} A, |iq| {mx[2]}, "
           f"voltage {mx[3] / 1000:.1f} ... {mx[4] / 1000:.1f} V, motor {mx[5]} C, controller {mx[6]} C, "
           f"speed {mx[7] / 100:.1f} km/h")
-    stack = struct.unpack("<H", raw("ui16_stack_used"))[0]
-    print(f"stack used: {stack} bytes (reserved 1024)")
+    if have_stack:
+        stack = struct.unpack("<H", raw("ui16_stack_used"))[0]
+        print(f"stack used: {stack} bytes (reserved 1024)")
+    else:
+        print("stack used: not in this firmware")
     lim = raw("ui8_limit_flags")[0]
     print("limits now: " + (", ".join(t for b, t in LIMITS.items() if lim & b) or "none")
           + ("  THROTTLE FAULT" if raw("ui8_throttle_fault")[0] else "")
@@ -157,6 +168,9 @@ def main():
                 why = {1: "invalid pins", 2: "missing edge"}.get(reason & 15, "unknown")
                 print(f"slot {slot}: {why}, mode {reason >> 4}, hall {hall}, "
                       f"speed_byte {speed}, cycles {cycles}{'+' if cycles == 255 else ''}")
+    if not have_scope:
+        print("scope: not in this firmware")
+        return
     state = raw("ui8_scope_state")[0]
     cause = raw("ui8_scope_cause")[0]
     print(f"scope: {SCOPE_STATES[state] if state < 4 else state}, every {raw('ui8_scope_decim')[0]}. FOC cycle"

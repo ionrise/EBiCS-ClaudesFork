@@ -97,6 +97,18 @@ class LabTests(unittest.TestCase):
         self.assertEqual([row[k] for k in lab.FIELDS],[0,42,-7,1,3,100,-90])
         self.assertEqual(lab.decode(buf,194,False)[64]["u_q"],0x1380)
 
+    def test_missing_scope(self):
+        with patch.object(lab.core, "read_symbols", return_value={"MS": (0x20000000, 64)}), patch.object(lab, "verify"):
+            label, rate, rows, trips = lab.acquire(object(), 0, 8, 38)
+        self.assertEqual(label, "Oscilloscope is not in this firmware")
+        self.assertEqual((rate, rows, trips), (8, None, []))
+
+    def test_phase_text_without_melody(self):
+        hall = {"display": "IONRISE", "sensorless": False, "melody_pct": 0}
+        other = {"display": "KM5S", "sensorless": False, "melody_pct": 0}
+        self.assertEqual(lab.core.phase_fault_text(0, hall), "OK")
+        self.assertEqual(lab.core.phase_fault_text(0, other), "not tested (melody off)")
+
     def test_partial(self):
         base = 0x20000000
         fields = {"ui8_scope_state":b"\x02", "ui8_scope_cause":b"\x03",
