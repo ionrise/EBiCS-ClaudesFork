@@ -303,8 +303,9 @@ class BikeSettings {
     if (d('phase_current_a') <= 0) p.add('Motor current must be above 0.');
     if (d('battery_current_a') <= 0 || d('battery_current_a') > 60) p.add('Battery current must be 0..60 A.');
     if (d('abs_current_a') < 1 || d('abs_current_a') > 110) p.add('Max phase current (trip) must be 1..110 A.');
-    if (d('phase_current_a') > d('abs_current_a'))
+    if (d('phase_current_a') > d('abs_current_a')) {
       p.add('Max phase current (trip) must be at least the motor current max.');
+    }
     return p;
   }
 }
