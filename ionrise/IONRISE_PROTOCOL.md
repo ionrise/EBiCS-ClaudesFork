@@ -441,8 +441,14 @@ when magic, version and size match and the CRC-32 (IEEE, as zlib) of bytes 0–2
 | 172 | i32 | fw_voltage_pct | % | % (0 = 90 %) | 50–98 | L |
 | 176 | i32 | melody_pct | % | % of phase current (0 = off) | 0–100 | R |
 | 180 | u8 ×8 | assist_pct[0..7] | % | levels 1–5 (bytes 5–7 = 0) | 0–100 | L |
-| 188 | u32 ×16 | reserved | 0 | hidden | 0 | – |
+| 188 | i32 | cur_gain_p | gain | hidden | 0–32767 | L |
+| 192 | i32 | cur_gain_i | gain | hidden | 0–32767 | L |
+| 196 | u32 | fw_erpm | electrical rpm | eRPM | 0–60000 | L |
+| 200 | i32 | abs_current_max_ma | mA | A, 0.1 (absolute max current) | 5–60 A, or 0 = unset | L |
+| 204 | u32 ×12 | reserved | 0 | hidden | 0 | – |
 | 252 | u32 | crc | CRC-32 of 0–251 | hidden, recomputed by the display | | – |
+
+Absolute max current (offset 200) is specified in [ABS_CURRENT.md](ABS_CURRENT.md). The display may read it with SET_READ and lower it with SET_WRITE + SET_APPLY. APPLY returns RANGE if the display tries to raise it above the owner ceiling loaded from the setup app. 0 means unset and keeps that owner ceiling. The CRC-32 covers this field.
 
 Flags (offset 8):
 

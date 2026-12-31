@@ -730,6 +730,7 @@ int main(void)
 	i32_ramp_step16 = (RS.current_ramp_ms > 0) ? (int32_t)(((uint32_t)RS.ph_current_max << 16) / ((uint32_t)RS.current_ramp_ms * 16)) : 0;
 	if (RS.current_ramp_ms > 0 && i32_ramp_step16 < 1) i32_ramp_step16 = 1;
 	settings_seal();
+	current_limits_apply(); // absolute max current: phase, battery and trip
     ui16_throttle_offset = RS.throttle_offset;
 	i8_direction = RS.reverse;
 	uint32_PAS_counter = RS.pas_timeout+1;
@@ -1084,6 +1085,7 @@ int main(void)
 		{ //current controller gains follow the settings (a display can replace RS live)
 			static int32_t p_old = -1, i_old = -1;
 			if (RS.cur_gain_p != p_old || RS.cur_gain_i != i_old) { p_old = RS.cur_gain_p; i_old = RS.cur_gain_i; current_gains_apply(); }
+			current_limits_apply(); // display LIVE apply can change RS; ISR reads the volatiles
 		}
 		if (ui8_uart_error && huart1.RxState == HAL_UART_STATE_READY && huart1.Lock == HAL_UNLOCKED) {
 			ui8_uart_error = 0;
@@ -1530,6 +1532,10 @@ int main(void)
 					if (MS.i_q_setpoint < -i32_lim) MS.i_q_setpoint = -i32_lim;
 				}
 			}
+
+			// Absolute max current: hard ceiling on the request, whatever produced it.
+			if (MS.i_q_setpoint > i32_lim_phase_units) MS.i_q_setpoint = i32_lim_phase_units;
+			if (MS.i_q_setpoint < -i32_lim_phase_units) MS.i_q_setpoint = -i32_lim_phase_units;
 
 			ui8_limit_flags = ui8_lim;
 			// Acknowledge only a COMPLETE control pass using new input.
@@ -3641,6 +3647,8 @@ detect_end:
 			//regen limit only while braking (like the old code): otherwise forward torque against a backwards
 			//rolling wheel (negative power) would be clamped to the regen limit, 0 A by default = no torque
 			int32_t i32_bat_limit = brake_flag ? RS.regen_current_max : MP.battery_current_max;
+			if (!brake_flag && i32_bat_limit > i32_lim_battery_ma) i32_bat_limit = i32_lim_battery_ma;
+			if (brake_flag && i32_bat_limit > i32_lim_abs_ma) i32_bat_limit = i32_lim_abs_ma;
 			if(i32_bat_limit > 131000) i32_bat_limit = 131000; //keeps *16384 inside int32: 32 bit hardware division in the ISR
 			if(i32_bat_limit < 0) i32_bat_limit = 0;
 			int32_t i32_iq_limit = (i32_bat_limit * 16384) / (7 * (int32_t)(CAL_I>>8) * i32_uq_abs);
@@ -3656,6 +3664,7 @@ detect_end:
 			// Reserve margin below the peak trip for sampling ripple and Hall angle steps.
             int32_t r = RS.ph_current_max;
             if (r>789) r=789; // 29.982 A trial, 37 A remains the absolute profile ceiling
+            if (r > i32_lim_phase_units) r = i32_lim_phase_units;
 			int32_t d = 0;
 #ifdef HYBRID
 			d = MS.i_d < 0 ? -MS.i_d : MS.i_d;
@@ -3713,6 +3722,10 @@ detect_end:
 			if (i32_iq_setpoint < -limit) i32_iq_setpoint = -limit;
 		}
 
+		// Absolute ceiling in the current loop itself, including paths that skip the vector limit.
+		if (i32_iq_setpoint > i32_lim_phase_units) i32_iq_setpoint = i32_lim_phase_units;
+		if (i32_iq_setpoint < -i32_lim_phase_units) i32_iq_setpoint = -i32_lim_phase_units;
+
 		// Do not store a full throttle ramp behind a speed, battery or vector clamp.
         // Preserve the fractional part when there is no clipping.
         if ((i32_iq_ramped16 >> 16) != i32_iq_setpoint)
@@ -3726,7 +3739,12 @@ detect_end:
 
 		//Control id
 		PI_id.recent_value = MS.i_d;
-		PI_id.setpoint = MS.i_d_setpoint;
+		{
+			int32_t i32_id_setpoint = MS.i_d_setpoint;
+			if (i32_id_setpoint > i32_lim_phase_units) i32_id_setpoint = i32_lim_phase_units;
+			if (i32_id_setpoint < -i32_lim_phase_units) i32_id_setpoint = -i32_lim_phase_units;
+			PI_id.setpoint = i32_id_setpoint;
+		}
 		q31_u_d_temp = -PI_control(&PI_id); //control direct current to zero (or the field weakening current)
 
 		// complex vector current controller: the rotating frame couples the axes (u_d sees -w*L*i_q, u_q +w*L*i_d). With

@@ -702,6 +702,7 @@ int main(void)
 	// field weakening: fw_current_max in fw_ramp_ms (16 FOC cycles per ms), voltage use to keep
 	if (RS.fw_current_max > RS.ph_current_max) RS.fw_current_max = RS.ph_current_max; //Id alone within the phase current
 	settings_seal(); //also the compiled defaults (no CRC in the table)
+	current_limits_apply(); // absolute max current: phase, battery and trip
 	i32_fw_step16 = (RS.fw_current_max > 0) ? (int32_t)(((uint32_t)RS.fw_current_max << 16) / ((uint32_t)(RS.fw_ramp_ms ? RS.fw_ramp_ms : 500) * 16)) : 0;
 	if (RS.fw_current_max > 0 && i32_fw_step16 < 1) i32_fw_step16 = 1;
 	i32_fw_u_start = (_U_MAX * (RS.fw_voltage_pct ? RS.fw_voltage_pct : 90)) / 100;
@@ -1059,6 +1060,7 @@ int main(void)
 		{ //current controller gains follow the settings (a display can replace RS live)
 			static int32_t p_old = -1, i_old = -1;
 			if (RS.cur_gain_p != p_old || RS.cur_gain_i != i_old) { p_old = RS.cur_gain_p; i_old = RS.cur_gain_i; current_gains_apply(); }
+			current_limits_apply(); // display LIVE apply can change RS; ISR reads the volatiles
 		}
 		if (ui8_uart_error && huart1.RxState == HAL_UART_STATE_READY && huart1.Lock == HAL_UNLOCKED) {
 			ui8_uart_error = 0;
@@ -1487,6 +1489,10 @@ int main(void)
 					if (MS.i_q_setpoint < -i32_lim) MS.i_q_setpoint = -i32_lim;
 				}
 			}
+
+			// Absolute max current: hard ceiling on the request, whatever produced it.
+			if (MS.i_q_setpoint > i32_lim_phase_units) MS.i_q_setpoint = i32_lim_phase_units;
+			if (MS.i_q_setpoint < -i32_lim_phase_units) MS.i_q_setpoint = -i32_lim_phase_units;
 
 			ui8_limit_flags = ui8_lim;
 
@@ -3664,6 +3670,8 @@ detect_end:
 			//regen limit only while braking (like the old code): otherwise forward torque against a backwards
 			//rolling wheel (negative power) would be clamped to the regen limit, 0 A by default = no torque
 			int32_t i32_bat_limit = brake_flag ? RS.regen_current_max : MP.battery_current_max;
+			if (!brake_flag && i32_bat_limit > i32_lim_battery_ma) i32_bat_limit = i32_lim_battery_ma;
+			if (brake_flag && i32_bat_limit > i32_lim_abs_ma) i32_bat_limit = i32_lim_abs_ma;
 			if(i32_bat_limit > 131000) i32_bat_limit = 131000; //keeps *16384 inside int32: 32 bit hardware division in the ISR
 			if(i32_bat_limit < 0) i32_bat_limit = 0;
 			int32_t i32_iq_limit = (i32_bat_limit * 16384) / (7 * (int32_t)(CAL_I>>8) * i32_uq_abs);
@@ -3692,6 +3700,7 @@ detect_end:
 			if (i32_e < -100) i32_e = -100;
 			//battery current (mA, motoring > 0 in both directions; MS.Battery_Current carries the direction sign)
 			if (!brake_flag && (q31_t_Battery_Current_accumulated >> 8) > (RS.fw_battery_current_max ? RS.fw_battery_current_max : MP.battery_current_max)) i32_e = -100;
+			if (!brake_flag && (q31_t_Battery_Current_accumulated >> 8) > i32_lim_abs_ma) i32_e = -100;
 			i32_fw_id16 -= (i32_fw_step16 * i32_e) / 100;
 			if (i32_fw_id16 > 0) i32_fw_id16 = 0;
 			if (i32_fw_id16 < -(RS.fw_current_max << 16)) i32_fw_id16 = -(RS.fw_current_max << 16);
@@ -3703,6 +3712,7 @@ detect_end:
 		if (MS.hall_angle_detect_flag && !ui8_KV_detect_flag &&
 				!(ui8_pid_state >= 1 && ui8_pid_state <= 3)) {
 			int32_t r = RS.ph_current_max;
+			if (r > i32_lim_phase_units) r = i32_lim_phase_units;
 			int32_t d = 0;
 #ifdef HYBRID
 			d = MS.i_d < 0 ? -MS.i_d : MS.i_d;
@@ -3748,6 +3758,10 @@ detect_end:
 			if (i32_iq_setpoint < -limit) i32_iq_setpoint = -limit;
 		}
 
+		// Absolute ceiling in the current loop itself, including paths that skip the vector limit.
+		if (i32_iq_setpoint > i32_lim_phase_units) i32_iq_setpoint = i32_lim_phase_units;
+		if (i32_iq_setpoint < -i32_lim_phase_units) i32_iq_setpoint = -i32_lim_phase_units;
+
 		//control iq
 		PI_iq.recent_value = MS.i_q;
 		PI_iq.setpoint = i32_iq_setpoint;
@@ -3756,7 +3770,12 @@ detect_end:
 
 		//Control id
 		PI_id.recent_value = MS.i_d;
-		PI_id.setpoint = MS.i_d_setpoint + i32_fw_id;
+		{
+			int32_t i32_id_setpoint = MS.i_d_setpoint + i32_fw_id;
+			if (i32_id_setpoint > i32_lim_phase_units) i32_id_setpoint = i32_lim_phase_units;
+			if (i32_id_setpoint < -i32_lim_phase_units) i32_id_setpoint = -i32_lim_phase_units;
+			PI_id.setpoint = i32_id_setpoint;
+		}
 		q31_u_d_temp = -PI_control(&PI_id); //control direct current to zero (or the field weakening current)
 
 		// complex vector current controller: the rotating frame couples the axes (u_d sees -w*L*i_q, u_q +w*L*i_d). With

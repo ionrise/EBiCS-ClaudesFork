@@ -173,6 +173,10 @@ FIELDS = [
      "Maximum motor phase current = motor power. Start low (10-15 A) and increase slowly."),
     ("battery_current_a", "Battery current max", "float", 15.0, "basic", "A",
      "Maximum current taken from the battery. Must not exceed what your battery/BMS allows."),
+    ("abs_current_a", "Absolute max current", "float", 30.0, "basic", "A",
+     "Hard ceiling above every other current limit: phase, battery, regen and anything a display requests. "
+     "The controller clamps the current loop to this value and trips if the measured phase current stays above it. "
+     "5 to 60 A. A display may lower it, never raise it above this setup value."),
     ("pas_magnets", "Pedal sensor magnets", "int", 12, "basic", "",
      "Number of magnets/pulses per crank turn of the pedal (PAS) sensor. Usually 12 or 32."),
     ("torque_sensor", "Torque sensor", "bool", False, "basic", "",
@@ -391,6 +395,18 @@ def check_settings(s):
         p.append("Speed/temperature wire and proportional regen can't both use AD2.")
     if idx and not (s.get("speed_on_wire") or s.get("temp_on_wire")):
         p.append("Speed/temperature wire is selected but neither speed nor temperature is ticked.")
+    try:
+        abs_a = float(s.get("abs_current_a", 30.0) or 30.0)
+    except (TypeError, ValueError):
+        abs_a = -1
+    if not 5.0 <= abs_a <= 60.0:
+        p.append("Absolute max current must be 5 ... 60 A.")
+    if float(s.get("phase_current_a", 0) or 0) > abs_a:
+        p.append("Motor current max must not exceed the absolute max current.")
+    if float(s.get("battery_current_a", 0) or 0) > abs_a:
+        p.append("Battery current max must not exceed the absolute max current.")
+    if float(s.get("regen_current_a", 0) or 0) > abs_a or float(s.get("regen_max_a", 0) or 0) > abs_a:
+        p.append("Regen current must not exceed the absolute max current.")
     if not 0 <= float(s.get("fw_current_a", 0) or 0) <= float(s.get("phase_current_a", 0) or 0):
         p.append("Field weakening current must be 0 ... the phase current.")
     if float(s.get("fw_battery_a", 0) or 0) < 0:
@@ -462,6 +478,7 @@ def generate_config_h(s):
     d("WHEEL_CIRCUMFERENCE", wheel_circumference(s)); d("GEAR_RATIO", max(1, int(s["gear_ratio"])))
     d("SPEEDLIMIT", s["speed_limit"]); d("PULSES_PER_REVOLUTION", max(1, int(s["pulses_per_rev"])))
     d("PH_CURRENT_MAX", units(s["phase_current_a"])); d("BATTERYCURRENT_MAX", ma(s["battery_current_a"]))
+    d("ABS_CURRENT_MAX_MA", ma(s.get("abs_current_a", 30.0)))
     d("REGEN_CURRENT", units(s["regen_current_a"])); d("REGEN_CURRENT_MAX", ma(s["regen_max_a"]))
     d("VOLTAGE_MIN", int(cutoff / cal_v)); d("VOLTAGE_MAX", int(vmax / cal_v)); d("SPEC_ANGLE", s["spec_angle"])
     d("CURRENT_RAMP_MS", max(0, min(10000, int(s.get("current_ramp_ms", 300)))))
@@ -595,6 +612,8 @@ def settings_block(s):
     if manual_pi(s):
         body = body[:188] + struct.pack("<ii", int(s["p_iq"]), int(s["i_iq"]))
     body += struct.pack("<I", int(s.get("fw_erpm", 0)))
+    abs_ma = max(5000, min(60000, int(round(float(s.get("abs_current_a", 30.0)) * 1000))))
+    body += struct.pack("<i", abs_ma)  # offset 200, absolute max current in mA
     body += bytes(SETTINGS_BLOCK_SIZE - 4 - len(body))
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 

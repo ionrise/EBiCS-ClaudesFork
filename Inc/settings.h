@@ -83,7 +83,8 @@ typedef struct {
 	int32_t cur_gain_p;             // 188  current controllers (Iq, Id) P gain from the motor detect, 0 = config.h
 	int32_t cur_gain_i;             // 192  I gain, 0 = config.h (P_FACTOR_I_Q / I_FACTOR_I_Q)
 	uint32_t fw_erpm;               // 196  electrical rpm, 0 = no additional FW limit
-	uint32_t reserved[13];          // 200  0
+	int32_t abs_current_max_ma;     // 200  absolute max current, mA. 0 = unset (board maximum). See ABS_CURRENT.md
+	uint32_t reserved[12];          // 204  0
 	uint32_t crc;                   // 252  CRC-32 (IEEE, like zlib) of bytes 0..251
 } ebics_settings_t;
 
@@ -96,6 +97,21 @@ uint8_t settings_check(const ebics_settings_t *f);   // 1 = valid block (the boo
 uint32_t settings_crc32(const uint8_t *data, uint32_t len);
 void settings_seal(void);                         // RS.crc after RS was changed in place (displays read RS as the block)
 uint8_t assist_from_level(uint8_t ui8_level);     // display level 1..5 -> 0..255 (RS.assist_pct)
+
+// Absolute max current. Owner ceiling is the value loaded from flash/config.h at boot.
+// A display may lower RS.abs_current_max_ma, never raise the effective limit above the owner ceiling.
+#define ABS_CURRENT_MIN_MA      5000
+#define ABS_CURRENT_MAX_MA      60000
+#define ABS_CURRENT_SAFE_MA     20000
+extern volatile int32_t i32_owner_abs_ma;        // setup-app ceiling, mA
+extern volatile int32_t i32_lim_phase_units;     // effective phase ceiling, internal units
+extern volatile int32_t i32_lim_battery_ma;      // effective battery ceiling, mA
+extern volatile int32_t i32_lim_abs_ma;          // effective absolute ceiling, mA
+int32_t abs_current_board_max_ma(void);
+int32_t abs_current_sanitize_owner(int32_t stored_ma);
+int32_t abs_current_effective_ma(int32_t stored_ma, int32_t owner_ma);
+uint8_t abs_current_display_ok(int32_t stored_ma); // 1 = display may apply this stored value
+void current_limits_apply(void);                  // recompute ISR limits and the overcurrent trip
 
 #define RS_FLAG(f) ((RS.flags & (f)) != 0)
 
