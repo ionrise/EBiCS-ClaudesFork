@@ -112,9 +112,7 @@ static const ebics_settings_t settings_default = {
 	.fw_battery_current_max = FW_BATTERY_CURRENT_MAX,
 	.fw_ramp_ms = FW_RAMP_MS,
 	.fw_voltage_pct = FW_VOLTAGE_PCT,
-#ifdef FW_ERPM
-	.fw_erpm = FW_ERPM,
-#endif
+	.rpm_limit = RPM_LIMIT,
 	.melody_pct = MELODY_PCT,
 	.assist_pct = {ASSIST_PCT_1, ASSIST_PCT_2, ASSIST_PCT_3, ASSIST_PCT_4, ASSIST_PCT_5},
 };
@@ -162,7 +160,7 @@ static uint8_t settings_plausible(const ebics_settings_t *s)
 	// field weakening: 0 everywhere in blocks written before it existed (= off, defaults)
 	if (s->fw_current_max < 0 || s->fw_current_max > 4000 || s->fw_battery_current_max < 0) return 0;
 	if (s->fw_ramp_ms < 0 || s->fw_ramp_ms > 10000) return 0;
-	if (s->fw_erpm > 60000) return 0;
+	if (s->rpm_limit > 60000) return 0;
 	if (s->fw_voltage_pct != 0 && (s->fw_voltage_pct < 50 || s->fw_voltage_pct > 98)) return 0;
 	if (s->melody_pct < 0 || s->melody_pct > 100) return 0;
 	return 1;

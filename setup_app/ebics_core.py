@@ -227,9 +227,9 @@ FIELDS = [
      "More top speed: when the battery voltage is used up, a negative d current lowers the motor's back-EMF. "
      "Max d current, 0 = off. Check the rated rotor speed before enabling. The motor current (d and q together) "
      "stays within the phase current, so less torque is left at high speed. Watch the motor temperature."),
-    ("fw_erpm", "FW RPM limit (electrical)", "int", 0, "advanced", "eRPM",
-     "Electrical RPM = motor RPM x pole pairs. With FW enabled, drive torque tapers from about 84% to zero by 96% to allow for speed lag. "
-     "0 disables this extra limit. No active braking or protection against external overspeed."),
+    ("fw_erpm", "RPM limit", "int", 0, "basic", "eRPM",
+     "Electrical RPM = motor RPM x pole pairs. Drive torque tapers from about 84% of this limit to zero at the limit, "
+     "with field weakening on or off. 0 disables the limit. No active braking or protection against external overspeed."),
     ("fw_battery_a", "Field weakening: battery current", "float", 0.0, "advanced", "A",
      "Battery current limit while field weakening (0 = the normal battery current). Limits the power at high speed."),
     ("fw_ramp_ms", "Field weakening: ramp", "int", 500, "advanced", "ms",
@@ -360,6 +360,18 @@ def wheel_circumference(s):
     return int(s.get("wheel_mm", 2240))
 
 
+def battery_adc_window(full_mv, cal_v=25):
+    """IONRISE Hall battery ADC plausibility window in counts (Src/ionrise_hall_main.inc)."""
+    cal_v = max(1, int(cal_v))
+    vmax = min(100000, max(20000, int(full_mv)))
+    hi_mv = vmax + (vmax >> 3)
+    if hi_mv < vmax + 4000:
+        hi_mv = vmax + 4000
+    lo = 8000 // cal_v
+    hi = min(4095, hi_mv // cal_v)
+    return lo, hi
+
+
 def battery_mv(s):
     """(cutoff_mv, full_mv, [bar1..bar5 mV]) from the cell count or the custom voltages."""
     cells = int(s.get("battery", 10))
@@ -403,7 +415,22 @@ def check_settings(s):
     if not 0 <= int(s.get("melody_pct", 50)) <= 100:
         p.append("Startup melody volume must be 0 ... 100 %.")
     if not 0 <= int(s.get("fw_erpm", 0)) <= 60000:
-        p.append("FW speed limit must be 0 ... 60000 electrical RPM.")
+        p.append("RPM limit must be 0 ... 60000 electrical RPM.")
+    try:
+        cal_v = int(s.get("cal_v", 25))
+    except (TypeError, ValueError):
+        cal_v = 0
+    if cal_v < 1:
+        p.append("Voltage calibration must be at least 1 mV/count.")
+    else:
+        cutoff, full, _ = battery_mv(s)
+        if cutoff / cal_v > 4095 or full / cal_v > 4095:
+            p.append("Battery voltage is outside the 12-bit ADC range for this voltage calibration.")
+        if s.get("display") == "IONRISE" and not s.get("sensorless"):
+            lo, hi = battery_adc_window(full, cal_v)
+            counts = full // cal_v
+            if counts < lo or counts > hi:
+                p.append("Full charge voltage is outside the IONRISE Hall battery ADC window.")
     if not 50 <= int(s.get("fw_voltage_pct", 90)) <= 98:
         p.append("Field weakening voltage use must be 50 ... 98 %.")
     if s.get("manual_current_pi"):
@@ -466,7 +493,8 @@ def generate_config_h(s):
     d("VOLTAGE_MIN", int(cutoff / cal_v)); d("VOLTAGE_MAX", int(vmax / cal_v)); d("SPEC_ANGLE", s["spec_angle"])
     d("CURRENT_RAMP_MS", max(0, min(10000, int(s.get("current_ramp_ms", 300)))))
     d("FW_CURRENT_MAX", units(s.get("fw_current_a", 0) or 0)); d("FW_BATTERY_CURRENT_MAX", ma(s.get("fw_battery_a", 0) or 0))
-    d("FW_ERPM", int(s.get("fw_erpm", 0)))
+    d("RPM_LIMIT", int(s.get("fw_erpm", 0)))
+    d("FW_ERPM", int(s.get("fw_erpm", 0)))  # older name, same electrical RPM limit
     d("FW_RAMP_MS", max(1, min(10000, int(s.get("fw_ramp_ms", 500))))); d("FW_VOLTAGE_PCT", max(50, min(98, int(s.get("fw_voltage_pct", 90) or 90))))
     d("MELODY_PCT", max(0, min(100, int(s.get("melody_pct", 50)))))
     if s.get("param_id"):   # temporary firmware that measures the motor parameters (sensorless setup)

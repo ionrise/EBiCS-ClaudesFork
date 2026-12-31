@@ -721,7 +721,7 @@ int main(void)
 	// This board has only about 1011 negative ADC counts on phase A.
     if (RS.ph_current_max > 973) RS.ph_current_max=973;
     RS.fw_current_max=0; // Locked until rotor rating and pole count are verified.
-    if (!RS.fw_erpm || RS.fw_erpm>BENCH_ERPM) RS.fw_erpm=BENCH_ERPM;
+    if (!RS.rpm_limit || RS.rpm_limit>BENCH_ERPM) RS.rpm_limit=BENCH_ERPM;
     i16_oc_limit = (RS.ph_current_max * 3) / 2;
     if (i16_oc_limit < 500) i16_oc_limit = 500;
     if (i16_oc_limit > 989) i16_oc_limit = 989;
@@ -2244,10 +2244,21 @@ int main(void)
 	/* USER CODE BEGIN 4 */
 
 	// Duplicate bus and throttle in reverse order. Check the internal reference too.
+// Battery ADC window follows the configured pack so 13S/14S (and custom) voltages
+// pass, while a stuck-low, stuck-high or disconnected reading still fails.
 static int valid_frame(const volatile uint16_t *f)
 {
+    int32_t cal = CAL_V > 0 ? CAL_V : 1;
+    int32_t vmax = RS.battery_voltage_max;
+    if (vmax < 20000) vmax = 20000;
+    if (vmax > 100000) vmax = 100000;
+    int32_t hi_mv = vmax + (vmax >> 3);          // 12.5 % headroom for regen and charger
+    if (hi_mv < vmax + 4000) hi_mv = vmax + 4000; // at least 4 V above full charge
+    int32_t lo = 8000 / cal;                     // 8 V: disconnected or stuck-low ADC
+    int32_t hi = hi_mv / cal;
+    if (hi > 4095) hi = 4095;                    // 12-bit ADC rail
     return f[8]>=1300 && f[8]<=1690 && f[7]>=1200 && f[7]<=2200 &&
-           f[0]>=800 && f[0]<=1800 &&
+           (int32_t)f[0]>=lo && (int32_t)f[0]<=hi &&
            (unsigned)(f[1]-f[9]+96)<=192 && (unsigned)(f[0]-f[10]+96)<=192;
 }
 // TIM3 owns this DMA transfer. Never reuse an incomplete sequence.
@@ -3673,10 +3684,10 @@ detect_end:
 				}
 #endif
 				// Electrical rpm. Use absolute speed for either motor direction.
-				// Bench ceiling also applies with FW disabled. KV uses its own
-                // voltage endpoint and must never be capped into a stalled ramp.
+				// RPM limit / bench ceiling applies with field weakening on or off.
+                // KV uses its own voltage endpoint and must never be capped into a stalled ramp.
                 if (!ui8_KV_detect_flag) {
-                    uint32_t ceiling=RS.fw_erpm;
+                    uint32_t ceiling=RS.rpm_limit;
                     if (!ceiling || ceiling>BENCH_ERPM) ceiling=BENCH_ERPM;
 					// The 16 ms filter lags on acceleration. Use the faster
 					// tracker only after the observer has taken over.

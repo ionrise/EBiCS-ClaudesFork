@@ -27,7 +27,7 @@ typedef int32_t q31_t;
 struct {int BDTR,SR,CCR1,CCR2,CCR3;} t;
 struct {int i_q_setpoint,hall_angle_detect_flag,u_q,u_d;} MS;
 struct {int integral_part,out;} PI_id,PI_iq;
-struct {uint32_t fw_erpm;} RS;
+struct {uint32_t rpm_limit;} RS;
 int q31_i_q_fil,q31_i_d_fil,ui8_KV_detect_flag,ui8_hyb_mode,brake_flag,ui8_hall_edges; volatile uint16_t ui16_ticks_since_hall;
 int i32_fw_id, q31_t_Battery_Current_accumulated, fresh=1,uint16_mapped_throttle,adcData[8],ui16_throttle_offset=735;
 int drive_fault,ui8_overcurrent,ui8_setup_state,i32_iq_ramped16,uint16_half_rotation_counter,uint16_full_rotation_counter;
@@ -47,7 +47,7 @@ assert(!locked);
 int cap(int rate0){
 int limit=789;
 i32_dtheta=rate0*256;
-"""+cut('// Bench ceiling','\n\t\t\t}\n\t\t\tint32_t room')+"""
+"""+cut('// RPM limit / bench ceiling','\n\t\t\t}\n\t\t\tint32_t room')+"""
 return limit;
 }
 int main(void){
@@ -70,7 +70,7 @@ ui8_KV_detect_flag=30;ui16_ticks_since_hall=1;tick(30);assert(!t.BDTR && !restar
 ui16_ticks_since_hall=1001;tick(30);assert(t.BDTR);ui8_KV_detect_flag=0;
 puts("PASS zero command, tiny reapply, refused rolling start, pending IRQ, fresh release, faults and KV start gate");
 for(int k=0;k<4;k++){
- RS.fw_erpm=(uint32_t[]){0,9000,10800,60000}[k];
+ RS.rpm_limit=(uint32_t[]){0,9000,10800,60000}[k];
  int last=789;
  for(int n=0;n<600000;n++){
  int v=cap(n);assert(v<=last && v>=0 && cap(-n)==v);

@@ -733,13 +733,13 @@ class SettingsPage(Page):
             "Basic": {
                 "Display & sound": "display melody_pct",
                 "Battery": "battery full_voltage_v voltage_min_v voltage_ramp_v",
-                "Wheel & speed": "wheel wheel_mm gear_ratio reverse speed_limit legal_mode",
+                "Wheel & speed": "wheel wheel_mm gear_ratio reverse speed_limit legal_mode fw_erpm",
                 "Drive current": "phase_current_a battery_current_a current_ramp_ms walk_current_a",
                 "Pedals & throttle": "pas_magnets torque_sensor throttle",
                 "Assist levels": "assist_1_pct assist_2_pct assist_3_pct assist_4_pct assist_5_pct individual_profile",
             },
             "Advanced": {
-                "Field weakening": "fw_current_a fw_erpm fw_battery_a fw_ramp_ms fw_voltage_pct",
+                "Field weakening": "fw_current_a fw_battery_a fw_ramp_ms fw_voltage_pct",
                 "Regeneration": "regen_current_a regen_max_a linear_regen",
                 "Speed sensors": "speed_sensor_external pulses_per_rev speed_temp_input speed_on_wire temp_on_wire speed_temp_threshold",
                 "Temperature": "ntc_pullup_ohm motor_temp_derate motor_temp_max",
@@ -856,13 +856,13 @@ class SettingsPage(Page):
                     rpm = int(value.get())
                     if not 0 <= rpm <= 60000:
                         raise ValueError
-                    msg = f"{rpm / 60:.1f} electrical Hz" if rpm else "Extra speed limit disabled"
+                    msg = f"{rpm / 60:.1f} electrical Hz" if rpm else "RPM limit disabled"
                 except ValueError:
                     msg = "Enter 0 to 60000 eRPM"
                 label.configure(text=msg)
             self.vars["fw_erpm"].trace_add("write", update_limit)
             update_limit()
-            ttk.Label(frame, wraplength=px(390), text="eRPM = rotor RPM × pole pairs. The limit reduces drive torque. It cannot brake an overspeeding wheel. A current of 0 A keeps field weakening off.").grid(row=row+1, column=0, columnspan=2, sticky="w")
+            ttk.Label(frame, wraplength=px(390), text="eRPM = rotor RPM × pole pairs. The limit reduces drive torque with field weakening on or off. It cannot brake an overspeeding wheel.").grid(row=row+1, column=0, columnspan=2, sticky="w")
 
         def wheel(event):
             canvas.yview_scroll(-int(event.delta / 120), "units")
