@@ -896,14 +896,15 @@ int main(void)
 		while(!ui8_adc_regular_flag && !drive_fault){}
         if(drive_fault) break;
 		boot_temp_counts+=adcData[7];
-        // Zero of the injected readings themselves: the regular scan differs by 2 to 5 counts on this board.
-        temp1+=ADC1->JDR1; //Phasecurrent 1 offset
+        // With the bridge off, the injected sample at the PWM trigger reads 0 on this board.
+        // The regular scan still sees the amplifier zero, about 1012 / 1041 / 1064 counts.
+        temp1+=adcData[2]; //Phasecurrent 1 offset
 		// Trim a high and a low outlier only in startup zero calibration.
-        uint16_t b_sample=(ADC2->JDR1+ADC2->JDR2)>>1;
+        uint16_t b_sample=adcData[3];
         if (b_sample<b_min) b_min=b_sample;
         if (b_sample>b_max) b_max=b_sample;
         temp2+=b_sample;
-		temp3+=ADC1->JDR2; //Phasecurrent 3 offset
+		temp3+=adcData[4]; //Phasecurrent 3 offset
 		temp4+=adcData[1]; //Throttle Offset
 		temp5+=adcData[6]; //Torque Offset on AD1
 
