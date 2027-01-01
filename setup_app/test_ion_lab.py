@@ -19,6 +19,23 @@ class LabTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<III",block,188),(0,0,15000))
         self.assertEqual(controller_read.unpack(block,s,38,False)["fw_erpm"],15000)
         self.assertTrue(core.check_settings(dict(s,fw_erpm=60001)))
+        self.assertIn("RPM limit", core.FIELD_BY_KEY["fw_erpm"][1])
+        self.assertEqual(core.FIELD_BY_KEY["fw_erpm"][5], "eRPM")
+
+    def test_battery_adc_window(self):
+        core = lab.core
+        for cells, full in ((13, 54600), (14, 58800), (10, 42000)):
+            lo, hi = core.battery_adc_window(full, 25)
+            counts = full // 25
+            self.assertGreaterEqual(counts, lo)
+            self.assertLessEqual(counts, hi)
+            self.assertLess(hi, 4095)
+            s = dict(core.default_settings(), display="IONRISE", sensorless=False, battery=cells)
+            self.assertFalse(core.check_settings(s))
+        lo, hi = core.battery_adc_window(54600, 25)
+        self.assertFalse(lo <= 0 <= hi)
+        self.assertFalse(lo <= 4000 <= hi)
+        self.assertTrue(core.check_settings(dict(core.default_settings(), cal_v=10, battery=13)))
 
     def test_fw_speed_and_vector(self):
         def command(hz,fw=200,d=0,voltage=0):
@@ -30,10 +47,15 @@ class LabTests(unittest.TestCase):
         for sign in (-1,1):
             self.assertEqual(command(sign*250),0)
             self.assertTrue(0 < command(sign*235) < 737)
-            self.assertEqual(command(sign*250,0),737)
+            self.assertEqual(command(sign*250,0),0)
             self.assertEqual(command(100,0,sign*750),0)
             self.assertLessEqual(command(100,0,sign*600)**2+600**2,737**2)
         self.assertEqual(command(200,0,0,1980),0)
+        x = lab.ms.Firmware(737,18000,fw_current_max=0)
+        x.guard,x.fw_erpm,x.dth = True,0,round(250*lab.ms.TS*2**32)
+        x.i_d,x.i_q_setpoint,x.u_demand16 = 0,737,0
+        x.runPIcontrol()
+        self.assertEqual(x.pi_iq.setpoint,737)
 
     def test_free_wheel_speed_limit(self):
         for rpm in (6000,15000,18000):
@@ -47,10 +69,13 @@ class LabTests(unittest.TestCase):
         for free in (False,True):
             old,_,trip = lab.run376(free,False)
             self.assertIsNotNone(trip)
-            self.assertAlmostEqual(old[-1]["Hz"],376,delta=3)
+            self.assertAlmostEqual(old[-1]["Hz"],360,delta=2)
+            self.assertEqual(old[-1]["cause"],"Peak")
+            self.assertLessEqual(max(r["ADC"] for r in old[:-1]),989*.038)
+            self.assertGreater(old[-1]["ADC"],989*.038)
             new,_,trip = lab.run376(free,True)
             self.assertIsNone(trip)
-            self.assertLess(max(x["ADC"] for x in new),41.99)
+            self.assertLessEqual(max(x["ADC"] for x in new),989*.038)
             if free:
                 self.assertLess(max(x["vector"] for x in new),28)
                 self.assertLess(new[-1]["Hz"],310)
@@ -64,7 +89,8 @@ class LabTests(unittest.TestCase):
         self.assertEqual(len(lab.trip_ripple()),456)
         old,_,trip = lab.simulate(lab.TRIP107,28,18,replay=True,legacy=True)
         self.assertIsNotNone(trip)
-        self.assertGreater(max(x['ADC'] for x in old),41.99)
+        self.assertGreater(old[-1]['ADC'],989*.038)
+        self.assertTrue(old[-1]['cause'])
         for bus in (33.8,36.4):
             new,g,trip = lab.simulate(dict(lab.TRIP107,V=bus),28,18,replay=True)
             self.assertEqual(g,(107,6))
@@ -97,6 +123,18 @@ class LabTests(unittest.TestCase):
         self.assertEqual([row[k] for k in lab.FIELDS],[0,42,-7,1,3,100,-90])
         self.assertEqual(lab.decode(buf,194,False)[64]["u_q"],0x1380)
 
+    def test_missing_scope(self):
+        with patch.object(lab.core, "read_symbols", return_value={"MS": (0x20000000, 64)}), patch.object(lab, "verify"):
+            label, rate, rows, trips = lab.acquire(object(), 0, 8, 38)
+        self.assertEqual(label, "Oscilloscope is not in this firmware")
+        self.assertEqual((rate, rows, trips), (8, None, []))
+
+    def test_phase_text_without_melody(self):
+        hall = {"display": "IONRISE", "sensorless": False, "melody_pct": 0}
+        other = {"display": "KM5S", "sensorless": False, "melody_pct": 0}
+        self.assertEqual(lab.core.phase_fault_text(0, hall), "OK")
+        self.assertEqual(lab.core.phase_fault_text(0, other), "not tested (melody off)")
+
     def test_partial(self):
         base = 0x20000000
         fields = {"ui8_scope_state":b"\x02", "ui8_scope_cause":b"\x03",
@@ -121,13 +159,13 @@ class LabTests(unittest.TestCase):
         self.assertEqual(g,(110,6))
         self.assertIsNone(trip)
         self.assertAlmostEqual(rows[-1]['Iq'],10,delta=.5)
-        self.assertAlmostEqual(rows[-1]["limit"],41.99)
+        self.assertAlmostEqual(rows[-1]["limit"],37.582)
         v["Angle"] = 60
         rows,g,trip = lab.simulate(v,28,18,auto=True)
         self.assertEqual(g,(135,6))
         self.assertTrue(0 < trip < 2)
-        self.assertTrue(all(x['ADC']>x['limit'] for x in rows[-4:]))
-        self.assertLessEqual(rows[-5]['ADC'],rows[-5]['limit'])
+        self.assertGreater(rows[-1]['ADC'],rows[-1]['limit'])
+        self.assertLessEqual(max(x['ADC'] for x in rows[:-1]),rows[-1]['limit'])
 
 
     def test_voltage_limit(self):

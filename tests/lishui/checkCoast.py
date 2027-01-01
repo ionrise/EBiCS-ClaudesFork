@@ -4,7 +4,7 @@ import subprocess as sp,struct,zlib
 s=Path('Src/ionrise_hall_main.inc').read_text('latin1')
 def cut(x,y):
  i=s.index(x);return s[i:s.index(y,i)]
-assert 'i32_uq_coast' not in s and 'RS.fw_current_max=0;' in s
+assert 'i32_uq_coast' not in s and 'RS.fw_current_max=315;' in s
 c=r"""
 #include <assert.h>
 #include <stdint.h>
@@ -25,6 +25,8 @@ c=r"""
 #define get_standstill_position() ((void)0)
 typedef int32_t q31_t;
 struct {int BDTR,SR,CCR1,CCR2,CCR3;} t;
+struct {int IDR;} gpioa;
+#define GPIOA (&gpioa)
 struct {int i_q_setpoint,hall_angle_detect_flag,u_q,u_d;} MS;
 struct {int integral_part,out;} PI_id,PI_iq;
 struct {uint32_t fw_erpm;} RS;
@@ -32,7 +34,7 @@ int q31_i_q_fil,q31_i_d_fil,ui8_KV_detect_flag,ui8_hyb_mode,brake_flag,ui8_hall_
 int i32_fw_id, q31_t_Battery_Current_accumulated, fresh=1,uint16_mapped_throttle,adcData[8],ui16_throttle_offset=735;
 int drive_fault,ui8_overcurrent,ui8_setup_state,i32_iq_ramped16,uint16_half_rotation_counter,uint16_full_rotation_counter;
 int locked,ui16_hyb_w,ui16_hyb_agree,i32_hyb_dth,hyb_rate,hyb_phase,q31_hyb_obs_old,q31_hyb_obs,i32_dtheta,ui16_moe_cycles;
-int i32_fw_id16,i32_u_demand16,ui8_oc_count,i8_recent_rotor_direction,i8_direction=1,i8_reverse_flag=1,ui16_timertics,ui8_hall_state=3;
+int fw_ramp,i32_fw_id16,i32_u_demand16,ui8_oc_count,i8_recent_rotor_direction,i8_direction=1,i8_reverse_flag=1,ui16_timertics,ui8_hall_state=3;
 uint32_t uint32_tics_filtered;
 """.replace('u_q,u_d;', 'u_q,u_d,Battery_Current;')+cut('static uint8_t restart_blocked;', 'static int32_t i32_u_demand16')+"""
 void tick(int target){
@@ -47,43 +49,43 @@ assert(!locked);
 int cap(int rate0){
 int limit=789;
 i32_dtheta=rate0*256;
-"""+cut('// Bench ceiling','\n\t\t\t}\n\t\t\tint32_t room')+"""
+"""+cut('// RPM limit / bench ceiling','\n\t\t\t}\n\t\t\tint32_t room')+"""
 return limit;
 }
 int main(void){
-MS.hall_angle_detect_flag=1;t.BDTR=32768;
+MS.hall_angle_detect_flag=1;t.BDTR=32768;gpioa.IDR=3;
 PI_iq.integral_part=1814*1024;ui8_hyb_mode=1;ui16_hyb_w=256;
 for(int n=0;n<8000;n++){ui16_ticks_since_hall=n%6;tick(0);assert(t.BDTR);}
 adcData[1]=773;uint16_mapped_throttle=4;tick(4);
 assert(t.BDTR && ui8_hyb_mode==1 && ui16_hyb_w==256 && PI_iq.integral_part==1814*1024);
-t.BDTR=0;tick(4);assert(!t.BDTR && restart_blocked);
-ui16_ticks_since_hall=5000;tick(4);assert(!t.BDTR);
-tick(0);assert(restart_blocked);
-adcData[1]=735;uint16_mapped_throttle=0;fresh=0;tick(0);assert(restart_blocked);
-fresh=1;tick(0);assert(!restart_blocked);
-t.SR=2;tick(4);assert(!t.BDTR && restart_blocked);
-t.SR=0;tick(0);ui8_overcurrent=1;tick(4);assert(!t.BDTR);ui8_overcurrent=0;
+t.BDTR=0;i8_recent_rotor_direction=-1;ui8_hall_edges=3;tick(4);
+assert(t.BDTR && !restart_blocked && i8_recent_rotor_direction==-1 && ui8_hall_edges==3);
+ui16_ticks_since_hall=5000;tick(0);assert(!t.BDTR);
+t.SR=2;ui16_ticks_since_hall=4;tick(4);assert(!t.BDTR && !restart_blocked);
+t.SR=0;tick(4);assert(t.BDTR && !restart_blocked);
+tick(0);ui16_ticks_since_hall=5000;tick(0);assert(!t.BDTR);
+ui8_overcurrent=1;tick(4);assert(!t.BDTR);ui8_overcurrent=0;
 drive_fault=1;tick(4);assert(!t.BDTR);drive_fault=0;
-tick(4);assert(t.BDTR && !PI_iq.integral_part && !ui8_hyb_mode);
-tick(0);assert(!t.BDTR);
+ui16_ticks_since_hall=5000;tick(4);assert(t.BDTR && !PI_iq.integral_part && !ui8_hyb_mode);
+tick(0);ui16_ticks_since_hall=5000;tick(0);assert(!t.BDTR);
 ui8_KV_detect_flag=30;ui16_ticks_since_hall=1;tick(30);assert(!t.BDTR && !restart_blocked);
 ui16_ticks_since_hall=1001;tick(30);assert(t.BDTR);ui8_KV_detect_flag=0;
-puts("PASS zero command, tiny reapply, refused rolling start, pending IRQ, fresh release, faults and KV start gate");
+puts("PASS zero command, tiny reapply, backwards rolling start, pending IRQ, faults and KV start gate");
 for(int k=0;k<4;k++){
  RS.fw_erpm=(uint32_t[]){0,9000,10800,60000}[k];
  int last=789;
  for(int n=0;n<600000;n++){
  int v=cap(n);assert(v<=last && v>=0 && cap(-n)==v);
- if(n>=184320)assert(!v);
+ if(n>=512000)assert(!v);
  last=v;
  }}
-ui16_hyb_w=256;hyb_rate=-184320*256;assert(!cap(0));
-ui16_hyb_w=0;ui16_ticks_since_hall=2;ui8_hall_edges=2;uint32_tics_filtered=460*8;
-assert(!cap(0));uint32_tics_filtered=500*8;assert(cap(0)>0 && cap(0)<789);
+ui16_hyb_w=256;hyb_rate=-512000*256;assert(!cap(0));
+ui16_hyb_w=0;ui16_ticks_since_hall=2;ui8_hall_edges=2;uint32_tics_filtered=166*8;
+assert(!cap(0));uint32_tics_filtered=180*8;assert(cap(0)>0 && cap(0)<789);
 uint32_tics_filtered=8000;
-for(int n=0;n<6;n++)hall_speed_guard(450);
+for(int n=0;n<6;n++)hall_speed_guard(166);
 assert(hall_overspeed && !cap(0));
-for(int n=0;n<6;n++)hall_speed_guard(500);
+for(int n=0;n<6;n++)hall_speed_guard(200);
 assert(!hall_overspeed && cap(0)==789);
 puts("PASS symmetric taper, Hall override, observer override, zero and excessive profile limits");
 }
@@ -104,7 +106,9 @@ c="""
 #include <stdio.h>
 #define TRIGGER_DEFAULT 2020
 #define TIM_SR_CC1IF 2
+#define ION_THREE_DUTY 1700
 struct {int char_dyn_adc_state;} MS;
+int adc_three, i16_ph1_current, i16_ph2_current;
 struct timer{int CCR4,SR;} t;
 #define TIM1 (&t)
 #define TIM2 (&t)
@@ -137,7 +141,7 @@ int main(){
 Path('coastADC.c').write_text(c)
 sp.run(['zig','cc','-O1','-fsanitize=undefined','coastADC.c','-o','coastADC.exe'],check=True)
 sp.run(['./coastADC.exe'],check=True)
-for p in ['railtest37.py','adtest37.py','ncunit37.py']:
+for p in ['railtest37.py','railmain.py','adtest37.py','ncunit37.py']:
  sp.run([sys.executable,p],check=True)
 from pathlib import Path
 import subprocess as sp

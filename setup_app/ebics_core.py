@@ -173,6 +173,11 @@ FIELDS = [
      "Maximum motor phase current = motor power. Start low (10-15 A) and increase slowly."),
     ("battery_current_a", "Battery current max", "float", 15.0, "basic", "A",
      "Maximum current taken from the battery. Must not exceed what your battery/BMS allows."),
+    ("abs_current_a", "Max phase current (trip)", "float", 48.0, "basic", "A",
+     "Phase overcurrent trip. The first measured sample above this value switches PWM off. "
+     "Allowed range 5 to 110 A, and at least the motor current max. Default 48 A. "
+     "If this is above the current the ADC can measure, the controller still trips when the current reading saturates. "
+     "A display may lower it, never raise it above this setup value."),
     ("pas_magnets", "Pedal sensor magnets", "int", 12, "basic", "",
      "Number of magnets/pulses per crank turn of the pedal (PAS) sensor. Usually 12 or 32."),
     ("torque_sensor", "Torque sensor", "bool", False, "basic", "",
@@ -223,15 +228,15 @@ FIELDS = [
     ("speed_throttle", "Throttle sets target speed", "bool", False, "advanced", "", ""),
     ("regen_current_a", "Brake regen current", "float", 0.0, "advanced", "A", "Phase current for regenerative braking (0 = off)."),
     ("regen_max_a", "Regen max into battery", "float", 0.0, "advanced", "A", ""),
-    ("fw_current_a", "Field weakening: max current", "float", 0.0, "advanced", "A",
+    ("fw_current_a", "Weakening current (Id)", "float", 0.0, "advanced", "A",
      "More top speed: when the battery voltage is used up, a negative d current lowers the motor's back-EMF. "
      "Max d current, 0 = off. Check the rated rotor speed before enabling. The motor current (d and q together) "
      "stays within the phase current, so less torque is left at high speed. Watch the motor temperature."),
-    ("fw_erpm", "FW RPM limit (electrical)", "int", 0, "advanced", "eRPM",
-     "Electrical RPM = motor RPM x pole pairs. With FW enabled, drive torque tapers from about 84% to zero by 96% to allow for speed lag. "
-     "0 disables this extra limit. No active braking or protection against external overspeed."),
-    ("fw_battery_a", "Field weakening: battery current", "float", 0.0, "advanced", "A",
-     "Battery current limit while field weakening (0 = the normal battery current). Limits the power at high speed."),
+    ("fw_erpm", "Electrical RPM limit", "int", 0, "advanced", "eRPM",
+     "Electrical RPM = motor RPM x pole pairs. With or without FW, drive torque tapers from about 84% to zero by 96% to allow for speed lag. "
+     "IONRISE Hall uses 10800 for zero. Other targets disable this extra limit at zero. No active braking or protection against external overspeed."),
+    ("fw_battery_a", "Battery limit during weakening", "float", 0.0, "advanced", "A",
+     "Battery current limit while field weakening (0 = normal battery current, capped at 10 A on IONRISE Hall). Limits the power at high speed."),
     ("fw_ramp_ms", "Field weakening: ramp", "int", 500, "advanced", "ms",
      "Time from 0 to the max field weakening current. Faster reacts quicker, slower is smoother."),
     ("fw_voltage_pct", "Field weakening: voltage use", "int", 90, "expert", "%",
@@ -250,7 +255,8 @@ FIELDS = [
     ("melody_pct", "Startup melody volume", "int", 50, "advanced", "%",
      "The motor plays the ionrise melody at power-up (~1 s, the wheel doesn't move) and checks the 3 motor phases: "
      "an open phase wire or a dead MOSFET is reported and the motor stays off. Peak current in % of the phase "
-     "current, 0 = off (no phase test then). Interrupted by the brake or by turning the wheel."),
+     "current, 0 = off (no phase test then). Interrupted by the brake or by turning the wheel. "
+     "The IONRISE Hall firmware leaves the melody out and still runs the phase test."),
     ("linear_regen", "Proportional regen on AD2", "bool", False, "advanced", "", "Analog brake sensor on AD2."),
     ("voltage_ramp_v", "Soft voltage ramp width", "float", 1.0, "advanced", "V",
      "Current is reduced smoothly within this voltage above the cutoff (motor) and below the full charge voltage (regen)."),
@@ -360,6 +366,16 @@ def wheel_circumference(s):
     return int(s.get("wheel_mm", 2240))
 
 
+def battery_adc_window(full_mv, cal_v=25):
+    """IONRISE Hall battery ADC plausibility window in counts (Src/ionrise_hall_main.inc)."""
+    cal_v = max(1, int(cal_v))
+    vmax = int(full_mv)
+    hi_mv = vmax + 8000
+    lo = 20000 // cal_v
+    hi = min(4095, hi_mv // cal_v)
+    return lo, hi
+
+
 def battery_mv(s):
     """(cutoff_mv, full_mv, [bar1..bar5 mV]) from the cell count or the custom voltages."""
     cells = int(s.get("battery", 10))
@@ -373,6 +389,61 @@ def battery_mv(s):
     bars = [int(cutoff + span * f) for f in (0.10, 0.25, 0.45, 0.65, 0.85)]
     return cutoff, full, bars
 
+
+def phase_trip_measure_counts(s, offsets=None):
+    """Short-side ADC counts before the 17-count rail guard, from the measured offsets when known."""
+    if offsets:
+        counts = 4095
+        for off in offsets:
+            off = int(off)
+            side = min(off - 17, 4095 - 17 - off)
+            if side < counts:
+                counts = side
+        return max(0, counts)
+    # No measured offset yet. IONRISE Hall accepts offsets from 1006. Other builds start near the raw 1024-count bias.
+    offset = 1006 if s.get("display") == "IONRISE" and not s.get("sensorless") else 1024
+    return min(offset - 17, 4095 - 17 - offset)
+
+
+def phase_trip_measure_a(s, offsets=None):
+    """Phase current at which the ADC saturates, from CAL_I and the offset."""
+    return phase_trip_measure_counts(s, offsets) * cal_i_ma(s.get("cal_i", "38LL<<8")) / 1000.0
+
+
+def phase_trip_max_a(s):
+    """Highest trip the apps accept. The MOSFET rating is 110 A."""
+    return 110.0
+
+
+def phase_trip_default_a(s):
+    """48 A, lowered only when that default is above the measurable range."""
+    measurable = phase_trip_measure_a(s)
+    return 48.0 if 48.0 <= measurable else round(measurable, 3)
+
+
+def phase_trip_warning(s, offsets=None):
+    """Warning text when the trip is above the measurable range, otherwise None."""
+    try:
+        trip = float(s.get("abs_current_a", 48.0) or 48.0)
+    except (TypeError, ValueError):
+        return None
+    measurable = phase_trip_measure_a(s, offsets)
+    if hall_ion(s) and trip>37.582:
+        return ("Hall 1.8 caps the actual peak trip at 37.582 A even when the profile requests more. "
+                "Protection also trips immediately when a measured phase saturates. Drive vector limit 29.982 A.")
+    if trip <= measurable:
+        return None
+    source = "the measured zero offset" if offsets else "the selected build's estimated zero offset"
+    return (f"Max phase current (trip) is {trip:g} A, above the {measurable:.3f} A this ADC can measure "
+            f"with CAL_I and {source}. The controller still trips when the current reading saturates, "
+            f"at about {measurable:.3f} A.")
+
+def hall_ion(s):
+    return s.get("display") == "IONRISE" and not s.get("sensorless")
+
+def fw_counts(s, units):
+    value = units(s.get("fw_current_a", 0) or 0)
+    return min(315, value) if hall_ion(s) else value
 
 def check_settings(s):
     """List of problems that would make a bad firmware, empty if fine."""
@@ -391,6 +462,23 @@ def check_settings(s):
         p.append("Speed/temperature wire and proportional regen can't both use AD2.")
     if idx and not (s.get("speed_on_wire") or s.get("temp_on_wire")):
         p.append("Speed/temperature wire is selected but neither speed nor temperature is ticked.")
+    try:
+        abs_a = float(s.get("abs_current_a", 48.0) or 48.0)
+    except (TypeError, ValueError):
+        abs_a = -1
+    if not 5.0 <= abs_a <= 110.0:
+        p.append("Max phase current (trip) must be 5 ... 110 A.")
+    if float(s.get("phase_current_a", 0) or 0) > abs_a:
+        p.append("Max phase current (trip) must be at least the motor current max, or normal riding would trip.")
+    if hall_ion(s):
+        if float(s.get("fw_current_a", 0) or 0)>12:
+            p.append("IONRISE Hall: weakening current must be 0 to 12 A.")
+        if not 0<=float(s.get("fw_battery_a",0) or 0)<=10:
+            p.append("IONRISE Hall: weakening battery limit must be 0 to 10 A.")
+        if int(s.get("fw_erpm",0))>30000:
+            p.append("IONRISE Hall: the maximum is 30000 electrical RPM.")
+        if int(s.get("fw_ramp_ms",500))<500:
+            p.append("IONRISE Hall: minimum field weakening ramp is 500 ms.")
     if not 0 <= float(s.get("fw_current_a", 0) or 0) <= float(s.get("phase_current_a", 0) or 0):
         p.append("Field weakening current must be 0 ... the phase current.")
     if float(s.get("fw_battery_a", 0) or 0) < 0:
@@ -403,7 +491,20 @@ def check_settings(s):
     if not 0 <= int(s.get("melody_pct", 50)) <= 100:
         p.append("Startup melody volume must be 0 ... 100 %.")
     if not 0 <= int(s.get("fw_erpm", 0)) <= 60000:
-        p.append("FW speed limit must be 0 ... 60000 electrical RPM.")
+        p.append("RPM limit must be 0 ... 60000 electrical RPM.")
+    try:
+        cal_v = int(s.get("cal_v", 25))
+    except (TypeError, ValueError):
+        cal_v = 0
+    if cal_v < 1:
+        p.append("Voltage calibration must be at least 1 mV/count.")
+    else:
+        cutoff, full, _ = battery_mv(s)
+        if cutoff / cal_v > 4095 or full / cal_v > 4095:
+            p.append("Battery voltage is outside the 12-bit ADC range for this voltage calibration.")
+        if s.get("display") == "IONRISE" and not s.get("sensorless"):
+            if full < 20000:
+                p.append("IONRISE Hall needs a full charge voltage of at least 20 V.")
     if not 50 <= int(s.get("fw_voltage_pct", 90)) <= 98:
         p.append("Field weakening voltage use must be 50 ... 98 %.")
     if s.get("manual_current_pi"):
@@ -462,10 +563,11 @@ def generate_config_h(s):
     d("WHEEL_CIRCUMFERENCE", wheel_circumference(s)); d("GEAR_RATIO", max(1, int(s["gear_ratio"])))
     d("SPEEDLIMIT", s["speed_limit"]); d("PULSES_PER_REVOLUTION", max(1, int(s["pulses_per_rev"])))
     d("PH_CURRENT_MAX", units(s["phase_current_a"])); d("BATTERYCURRENT_MAX", ma(s["battery_current_a"]))
+    d("PHASE_TRIP_MA", ma(s.get("abs_current_a", 48.0)))
     d("REGEN_CURRENT", units(s["regen_current_a"])); d("REGEN_CURRENT_MAX", ma(s["regen_max_a"]))
     d("VOLTAGE_MIN", int(cutoff / cal_v)); d("VOLTAGE_MAX", int(vmax / cal_v)); d("SPEC_ANGLE", s["spec_angle"])
     d("CURRENT_RAMP_MS", max(0, min(10000, int(s.get("current_ramp_ms", 300)))))
-    d("FW_CURRENT_MAX", units(s.get("fw_current_a", 0) or 0)); d("FW_BATTERY_CURRENT_MAX", ma(s.get("fw_battery_a", 0) or 0))
+    d("FW_CURRENT_MAX", fw_counts(s, units)); d("FW_BATTERY_CURRENT_MAX", ma(s.get("fw_battery_a", 0) or 0))
     d("FW_ERPM", int(s.get("fw_erpm", 0)))
     d("FW_RAMP_MS", max(1, min(10000, int(s.get("fw_ramp_ms", 500))))); d("FW_VOLTAGE_PCT", max(50, min(98, int(s.get("fw_voltage_pct", 90) or 90))))
     d("MELODY_PCT", max(0, min(100, int(s.get("melody_pct", 50)))))
@@ -569,7 +671,7 @@ def settings_block_values(s):
          "obs_angle_offset": int.from_bytes((int(round(float(s.get("obs_angle_deg", 20.0)) / 180.0 * 2 ** 31)) & 0xFFFFFFFF)
                                             .to_bytes(4, "little"), "little", signed=True),
          "current_ramp_ms": max(0, min(10000, int(s.get("current_ramp_ms", 300)))),
-         "fw_current_max": max(0, min(4000, units(s.get("fw_current_a", 0) or 0))),
+         "fw_current_max": max(0, min(4000, fw_counts(s, units))),
          "fw_battery_current_max": max(0, ma(s.get("fw_battery_a", 0) or 0)),
          "fw_ramp_ms": max(1, min(10000, int(s.get("fw_ramp_ms", 500)))),
          "fw_voltage_pct": max(50, min(98, int(s.get("fw_voltage_pct", 90) or 90))),
@@ -595,6 +697,8 @@ def settings_block(s):
     if manual_pi(s):
         body = body[:188] + struct.pack("<ii", int(s["p_iq"]), int(s["i_iq"]))
     body += struct.pack("<I", int(s.get("fw_erpm", 0)))
+    abs_ma = int(round(float(s.get("abs_current_a", 48.0)) * 1000))
+    body += struct.pack("<i", abs_ma)  # offset 200, max phase current trip in mA
     body += bytes(SETTINGS_BLOCK_SIZE - 4 - len(body))
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 
@@ -618,7 +722,7 @@ def build_firmware(settings, log=print, root=None):
             log("ERROR: missing IONRISE Hall firmware version.")
             return False
         number = int(version[1], 16)
-        log(f"IONRISE Hall {number >> 8}.{number & 255} bench build, FW disabled, torque taper to 10800 eRPM")
+        log(f"IONRISE Hall {number >> 8}.{number & 255} build, configurable field weakening up to 30000 eRPM")
         if check_settings(settings):
             log("ERROR: " + " / ".join(check_settings(settings)))
             return False
@@ -628,10 +732,17 @@ def build_firmware(settings, log=print, root=None):
         if settings.get("speed_throttle") or settings.get("disable_dyn_adc"):
             log("ERROR: this board requires dynamic current sampling and current-mode throttle.")
             return False
-        if float(settings.get("fw_current_a", 0) or 0) != 0:
+        if number < 0x0106 and float(settings.get("fw_current_a", 0) or 0) != 0:
             log("ERROR: field weakening is locked on the bench target. Set FW current to 0 A.")
             return False
+    # Lower only the 48 A default when this build cannot measure 48 A. Any other value up to 110 A stays.
+    if float(settings.get("abs_current_a", 48.0) or 48.0) == 48.0 and phase_trip_default_a(settings) < 48.0:
+        settings = dict(settings, abs_current_a=phase_trip_default_a(settings))
     gcc, make = find_toolchain()
+    if hall_ion(settings) and number >= 0x0106:
+        modern = shutil.which("arm-none-eabi-gcc")
+        if modern:
+            gcc = str(Path(modern).parent)
     if not gcc or not make:
         log("ERROR: ARM compiler or make not found. Install STM32CubeIDE or System Workbench (Ac6).")
         return False
@@ -641,9 +752,18 @@ def build_firmware(settings, log=print, root=None):
     env["PATH"] = os.pathsep.join([gcc, str(Path(make).parent), env.get("PATH", "")])
     debug_dir.mkdir(exist_ok=True)
     run([make, "-f", "../make/makefile", "clean"], cwd=debug_dir, env=env, timeout=60)
+    # GCC 7 on CI rejects -Oz. Newer compilers use it so the Hall image still fits.
+    oz = False
+    if hall_ion(settings) and number >= 0x0106:
+        probe = subprocess.run([str(Path(gcc)/"arm-none-eabi-gcc"), "-Oz", "-x", "c", "-c", "-", "-o", os.devnull],
+                               input=b"", capture_output=True)
+        oz = probe.returncode == 0
     for f in make_dir.iterdir():
         if f.is_file():
-            shutil.copy2(f, debug_dir / f.name)
+            dest = debug_dir / f.name
+            shutil.copy2(f, dest)
+            if oz and f.name in ("makefile","subdir_src.mk","subdir_drivers.mk"):
+                dest.write_bytes(dest.read_bytes().replace(b" -Os ", b" -Oz "))
     for sub in ("Drivers/STM32F1xx_HAL_Driver/Src", "Startup", "Src"):  # case matters on Linux (CI)
         (debug_dir / sub).mkdir(parents=True, exist_ok=True)
     shutil.copy2(debug_dir / "subdir_drivers.mk", debug_dir / "Drivers/STM32F1xx_HAL_Driver/Src/subdir.mk")
@@ -810,6 +930,7 @@ class StLink:
 LIVE_VARS = {
     # name: (type, offset inside the symbol, label)
     "ui32_setup_magic": ("u32", 0),
+    "drive_fault": ("u8", 0),
     "ui8_setup_state": ("u8", 0),
     "ui8_setup_cmd": ("u8", 0),
     "ui8_setup_progress": ("u8", 0),
@@ -969,7 +1090,8 @@ def hall_directions_deg(snap):
 
 def phase_fault_text(fault, s):
     """Live view text for ui8_phase_fault (phase test of the startup melody)."""
-    if not int(s.get("melody_pct", 50) or 0):
+    hall = s.get("display") == "IONRISE" and not s.get("sensorless")
+    if not hall and not int(s.get("melody_pct", 50) or 0):
         return "not tested (melody off)"
     if not fault:
         return "OK"

@@ -112,11 +112,10 @@ static const ebics_settings_t settings_default = {
 	.fw_battery_current_max = FW_BATTERY_CURRENT_MAX,
 	.fw_ramp_ms = FW_RAMP_MS,
 	.fw_voltage_pct = FW_VOLTAGE_PCT,
-#ifdef FW_ERPM
 	.fw_erpm = FW_ERPM,
-#endif
 	.melody_pct = MELODY_PCT,
 	.assist_pct = {ASSIST_PCT_1, ASSIST_PCT_2, ASSIST_PCT_3, ASSIST_PCT_4, ASSIST_PCT_5},
+	.abs_current_max_ma = PHASE_TRIP_MA,
 };
 
 uint32_t settings_crc32(const uint8_t *data, uint32_t len)
@@ -180,6 +179,10 @@ void settings_load(void)
 	const ebics_settings_t *f = (const ebics_settings_t *) EBICS_SETTINGS_ADDR;
 	RS = settings_default;
 	ui8_settings_source = 0;
+	if (settings_check(f) && f->abs_current_max_ma)
+		i32_owner_abs_ma = f->abs_current_max_ma;
+	else
+		i32_owner_abs_ma = RS.abs_current_max_ma;
 #if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
 	// a block the IONRISE display handed over through a software reset (RAM kept): used once, a power cycle
 	// falls back to the flash block (the display pushes its profile again)
@@ -212,4 +215,33 @@ uint8_t assist_from_level(uint8_t ui8_level)
 	if (!p) p = ui8_level * 20U;
 	if (p > 100) p = 100;
 	return (uint8_t) ((p * 255U) / 100U);
+}
+
+int32_t i32_owner_abs_ma = 48000;
+uint8_t abs_current_display_ok(int32_t stored_ma, int32_t phase_limit_units) {
+	int32_t cal = (int32_t)(CAL_I >> 8);
+	if (!stored_ma) return 1;
+	return ((uint32_t)stored_ma - 5000u) <= 105000u && stored_ma <= i32_owner_abs_ma && stored_ma >= phase_limit_units * cal;
+}
+// Trip in ADC counts. A missing or limited trip is replaced in the block, so a display shows the one in use.
+int16_t current_trip(ebics_settings_t *s) {
+	int32_t cal = (int32_t)(CAL_I >> 8);
+	int32_t ma = s->abs_current_max_ma ? s->abs_current_max_ma : i32_owner_abs_ma;
+	int32_t counts, asked;
+	if (((uint32_t)ma - 5000u) > 105000u) ma = 48000;
+	asked = counts = ma / cal;
+#ifndef ION_HALL_BOARD
+	if (counts > 32767) counts = 32767; /* CAL_I can change; Hall is locked at 38 mA/count */
+#endif
+	if (counts < s->ph_current_max) counts = s->ph_current_max;
+#ifdef ION_HALL_BOARD
+    // The board ceiling is independent of the requested owner limit.
+    if (counts>ION_TRIP_MAX) counts=ION_TRIP_MAX;
+	// Keep the exact value while it is in use, a display compares it with what it sent.
+	if (counts != asked || ma != s->abs_current_max_ma) s->abs_current_max_ma = counts * cal;
+#endif
+	return (int16_t)counts;
+}
+void current_limits_apply(void) {
+	i16_oc_limit = current_trip(&RS);
 }

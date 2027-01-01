@@ -77,6 +77,7 @@
 #define ION_CAP_SENSORLESS   (1u << 7)   /* runs sensorless */
 #define ION_CAP_REGEN        (1u << 8)   /* regenerative braking */
 #define ION_CAP_FIELD_WEAK   (1u << 9)   /* field weakening */
+#define ION_CAP_LEARN_STOP    (1u << 11)
 #define ION_CAP_MOTOR_DETECT (1u << 10)  /* ACTION motor parameter detect (sensorless observer) */
 
 /* handshake key (constant; proves both ends speak IONRISE, it is not encryption) */
@@ -155,6 +156,7 @@
 #define ION_ER_COMM          (1u << 11)   /* controller saw the display time out */
 #define ION_ER_SETTINGS      (1u << 12)   /* stored settings rejected */
 #define ION_ER_SPEED_SENSOR  (1u << 13)
+#define ION_ER_LEARN_STOP    (1u << 14) /* User stopped learning, restart required */
 
 /* ---------------- settings ---------------- */
 #define ION_SPACE_ACTIVE     0u

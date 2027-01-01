@@ -8,7 +8,7 @@ import ebics_core as core
 
 class ControllerTests(unittest.TestCase):
     def test_manual_pi(self):
-        s = dict(core.default_settings(), display="IONRISE", manual_current_pi=True,
+        s = dict(core.default_settings(), display="IONRISE", abs_current_a=round(core.phase_trip_max_a({"display":"IONRISE","sensorless":False,"cal_i":"38LL<<8"}), 3), manual_current_pi=True,
                  p_iq="107", i_iq="6", p_id="107", i_id="6")
         self.assertIn("#define ION_MANUAL_PI 1", core.generate_config_h(s))
         read = cr.unpack(core.settings_block(s), s, 38, False)

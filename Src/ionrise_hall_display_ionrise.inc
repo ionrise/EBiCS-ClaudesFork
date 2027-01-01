@@ -62,7 +62,7 @@ static uint8_t staging[EBICS_SETTINGS_SIZE] __attribute__((aligned(4)));
 
 const ionc_info_t ionc_info = {
 	ION_FW_EBICS_LISHUI, 0, ION_HALL_VERSION, ION_LAYOUT_EBICS_V1, 1, EBICS_SETTINGS_SIZE,
-	ION_CAP_LIVE_APPLY | ION_CAP_HANDOFF | (1u<<11)
+	ION_CAP_LIVE_APPLY | ION_CAP_HANDOFF | ION_CAP_LEARN_STOP | ION_CAP_FIELD_WEAK
 #ifdef SENSORLESS
 	| ION_CAP_SENSORLESS | ION_CAP_MOTOR_DETECT
 #else
@@ -99,8 +99,10 @@ void ionc_port_control(const uint8_t *req)
 	uint16_t limit = ion_get16(req + ION_TQ_SPEED_LIMIT);
 	extern volatile uint16_t adcData[9];
     extern uint16_t ui16_throttle_offset;
-    if (!req[ION_TQ_ASSIST] && !(req[ION_TQ_FLAGS]&ION_CF_WALK) &&
-        !uint16_mapped_throttle && adcData[1]<=ui16_throttle_offset+20) ION.stop=0;
+    /* A settings save stops telemetry for more than 500 ms, so the link timeout sets ION.stop.
+     * The display keeps sending the selected assist level. Waiting for assist 0 left the motor off.
+     * Resume only with the throttle released. */
+    if (!uint16_mapped_throttle && adcData[1]<=ui16_throttle_offset+20) ION.stop=0;
 	MS.assist_level = ION.stop ? 0 : req[ION_TQ_ASSIST];       // 0..255, same path as KM5S
 	ION.walk = !ION.stop && (req[ION_TQ_FLAGS] & ION_CF_WALK) ? 1 : 0;
 	ui8_Push_Assist_flag = ION.walk;
@@ -207,7 +209,8 @@ void ionc_port_telemetry(uint8_t *r)
 	if (ui8_phase_fault) er |= ION_ER_PHASE;
 	if (ui8_settings_source == 2) er |= ION_ER_SETTINGS;
 	if (ui8_throttle_fault || drive_fault == 2) er |= ION_ER_THROTTLE;
-	if (ui8_stall_limited || drive_fault) er |= ION_ER_STALL;
+	if (drive_fault==5) er |= ION_ER_LEARN_STOP;
+    else if (ui8_stall_limited || drive_fault) er |= ION_ER_STALL;
 	t->errors = er;
 	t->code = ui8_overcurrent ? 0x21 : ui8_phase_fault ? 0x23 : ui8_throttle_fault ? 0x22 : 0;
 }
@@ -218,16 +221,24 @@ uint8_t ionc_port_apply(uint8_t mode)
 	if(ui8_setup_state==1 || ui8_setup_state==2 || ui8_overcurrent) return ION_E_BUSY;
     if (mode & ION_APPLY_PERSIST) return ION_E_UNSUPPORTED;    // no free flash page
 	if (!settings_check((const ebics_settings_t *) staging)) return ION_E_INVALID;
-	// 37 A board ceiling, including display profiles and RAM handoff.
+	// Display may lower the absolute max current, or leave it unset (0). It may not raise it.
+	if (!abs_current_display_ok(((const ebics_settings_t *) staging)->abs_current_max_ma,
+			((const ebics_settings_t *) staging)->ph_current_max)) return ION_E_RANGE;
+	// Board ceilings, including display profiles and RAM handoff.
     ebics_settings_t *test = (ebics_settings_t *) staging;
-    if (test->ph_current_max > 973) test->ph_current_max=973;
-    test->fw_current_max = 0;
+    if (test->ph_current_max > ION_PHASE_MAX) test->ph_current_max=ION_PHASE_MAX;
+    if(test->fw_current_max>315) test->fw_current_max=315;
+    if(test->fw_battery_current_max>10000) test->fw_battery_current_max=10000;
+    if(!test->fw_erpm) test->fw_erpm=10800;
+    if(test->fw_erpm>30000) test->fw_erpm=30000;
+    int16_t trip = current_trip(test);
     test->crc = settings_crc32(staging, EBICS_SETTINGS_SIZE - 4);
     if (mode & ION_APPLY_LIVE) {
 		__disable_irq();
 		memcpy(&RS, staging, EBICS_SETTINGS_SIZE);
-		__enable_irq();
+		i16_oc_limit = trip;
 		ui8_settings_source = 3;
+		__enable_irq();
 	}
 	if (mode & ION_APPLY_REBOOT) {
 		memcpy(ion_handoff.block, staging, EBICS_SETTINGS_SIZE);
@@ -242,7 +253,11 @@ uint8_t ionc_port_action(uint8_t action, const uint8_t *arg)
 {
 	(void) arg;
 	if (drive_fault) return ION_E_BUSY;
-	if(action==ION_ACT_MOTOR_STOP) { ionc_port_link_lost(); return ION_OK; }
+	if(action==ION_ACT_MOTOR_STOP) {
+        ionc_port_link_lost();
+        if (drive_fault==4 && !ui8_overcurrent) drive_fault=5;
+        return ION_OK;
+    }
     if(ui8_setup_state==1 || ui8_setup_state==2 || ui8_overcurrent) return ION_E_BUSY;
     switch (action) {
 	case ION_ACT_REBOOT:

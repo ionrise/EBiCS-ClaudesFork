@@ -416,7 +416,11 @@ uint32_t isqrt32(uint32_t x);
 static void set_inj_channel(char state);
 void get_standstill_position();
 void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta);
+#if ION_STARTUP_MELODY
 static void play_melody(void);
+#else
+static void phase_test(void);
+#endif
 static void display_uart_restart(void);
 extern volatile uint8_t ui8_uart_error;
 uint8_t pid_measure_rl(void);
@@ -691,10 +695,6 @@ int main(void)
 
 	//runtime settings: block written by the Android setup app, or the config.h values
 	settings_load();
-	// software overcurrent trip at 1.5x the max phase current (at least the hall autodetect current, at most the ADC range)
-	i16_oc_limit = (RS.ph_current_max * 3) / 2;
-	if (i16_oc_limit < 500) i16_oc_limit = 500;
-	if (i16_oc_limit > 1950) i16_oc_limit = 1950;
 	// current ramp: full phase current in current_ramp_ms (FOC runs at 15779 Hz, ~16 cycles per ms; 32 bit math:
 	// a 64 bit division here pulled in ~1 KB of library code)
 	i32_ramp_step16 = (RS.current_ramp_ms > 0) ? (int32_t)(((uint32_t)RS.ph_current_max << 16) / ((uint32_t)RS.current_ramp_ms * 16)) : 0;
@@ -702,6 +702,7 @@ int main(void)
 	// field weakening: fw_current_max in fw_ramp_ms (16 FOC cycles per ms), voltage use to keep
 	if (RS.fw_current_max > RS.ph_current_max) RS.fw_current_max = RS.ph_current_max; //Id alone within the phase current
 	settings_seal(); //also the compiled defaults (no CRC in the table)
+	current_limits_apply();
 	i32_fw_step16 = (RS.fw_current_max > 0) ? (int32_t)(((uint32_t)RS.fw_current_max << 16) / ((uint32_t)(RS.fw_ramp_ms ? RS.fw_ramp_ms : 500) * 16)) : 0;
 	if (RS.fw_current_max > 0 && i32_fw_step16 < 1) i32_fw_step16 = 1;
 	i32_fw_u_start = (_U_MAX * (RS.fw_voltage_pct ? RS.fw_voltage_pct : 90)) / 100;
@@ -1041,7 +1042,11 @@ int main(void)
 
 	get_standstill_position();
 
+#if ION_STARTUP_MELODY
 	play_melody();
+#else
+	phase_test();
+#endif
 
 	//	init_watchdog();
 
@@ -2412,17 +2417,21 @@ int main(void)
 			} // end case
 #endif
 
-			//software overcurrent trip: a phase current above the limit for 4 FOC cycles in a row switches the PWM off
-			//(the hardware break input is not used on this board)
+			//software overcurrent trip: the first phase-current sample above the limit switches the PWM off.
+			// A raw ADC sample within 17 counts of either rail is saturation: trip immediately, even if the
+			// configured trip is above what this offset and CAL_I can measure.
 			{
+				int16_t i16_raw1 = (int16_t) ADC1->JDR1, i16_raw2 = (int16_t) ADC2->JDR1;
+				uint8_t ui8_rail = (uint32_t)(i16_raw1 + ADC1->JOFR1 - 17u) > 4061u ||
+				                   (uint32_t)(i16_raw2 + ADC2->JOFR1 - 17u) > 4061u;
 				int16_t i16_a = i16_ph1_current < 0 ? -i16_ph1_current : i16_ph1_current;
 				int16_t i16_b = i16_ph2_current < 0 ? -i16_ph2_current : i16_ph2_current;
 				int16_t i16_c = i16_ph1_current + i16_ph2_current;
 				if (i16_c < 0) i16_c = -i16_c;
 				if (i16_b > i16_a) i16_a = i16_b;
 				if (i16_c > i16_a) i16_a = i16_c;
-				if (i16_a > i16_oc_limit && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
-					if (++ui8_oc_count >= 4) {
+				if ((ui8_rail || i16_a > i16_oc_limit) && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+					{ // VESC abs over-current, or ADC saturation
 						CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 						if (ui8_oc_trips < 3) {
 							volatile int16_t *p = i16_oc_input[ui8_oc_trips];
@@ -3214,6 +3223,8 @@ detect_end:
 	// of it each. An open phase wire or a dead MOSFET is found before the ride: ui8_phase_fault, motor blocked.
 	// The voltage is adjusted so the peak current is melody_pct of the phase current (the coil impedance rises
 	// with the frequency). Brake, wheel movement or an overcurrent trip end it.
+	// ION_STARTUP_MELODY 0 keeps the same phase check on a short 1 kHz pulse per axis and drops the notes.
+#if ION_STARTUP_MELODY
 	static const uint8_t ui8_melody[][3] = { // note Hz/16 (0 = pause), length in 5 ms, volume in 1/8
 		{49, 20, 8}, {0, 6, 0}, {65, 20, 8}, {0, 6, 0}, {82, 68, 8}, {0, 14, 0}, {98, 14, 5}, {0, 5, 0}, {131, 60, 6}};
 
@@ -3285,6 +3296,67 @@ detect_end:
 			ui8_oc_trips = 255;
 		}
 	}
+#else
+	// Same open-phase check as the melody, without the notes. One 1 kHz pulse on each axis.
+	static void phase_test(void) {
+		static const int16_t i16_axis[3][2] = {{1024, 0}, {-512, 887}, {-512, -887}};
+		int32_t i32_target = RS.ph_current_max / 2;
+		int32_t i32_amp = 150;
+		uint32_t ui32_halls = ui32_hall_events;
+		uint8_t ui8_axis, k, ui8_faults = 0;
+		if (i32_target < 40) i32_target = 40;
+		i16_tone_amp = 0;
+		ui8_tone_on = 1;
+		SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		ui32_tone_step = 1000UL * 272196UL;
+		for (ui8_axis = 0; ui8_axis < 3; ui8_axis++) {
+			uint16_t ui16_max[3] = {0, 0, 0};
+			uint16_t t;
+			i16_tone_ca = i16_axis[ui8_axis][0];
+			i16_tone_sa = i16_axis[ui8_axis][1];
+			for (t = 0; t < 40; t++) {
+				int32_t i32_env = 256;
+				if (t < 5) i32_env = t * 51;
+				if (40 - t < 8) i32_env = (40 - t) * 32;
+				if (i32_amp > 1800) i32_amp = 1800;
+				i16_tone_amp = (int16_t) ((i32_amp * i32_env) >> 8);
+				HAL_Delay(1);
+				HAL_IWDG_Refresh(&hiwdg);
+				if ((t & 3) == 3 && i32_env == 256) {
+					uint16_t ui16_p = 0;
+					for (k = 0; k < 3; k++) {
+						if (ui16_tone_peak[k] > ui16_p) ui16_p = ui16_tone_peak[k];
+						if (ui16_tone_peak[k] > ui16_max[k]) ui16_max[k] = ui16_tone_peak[k];
+						ui16_tone_peak[k] = 0;
+					}
+					if (ui16_p < i32_target) i32_amp += (i32_amp >> 3) + 1;
+					else i32_amp -= i32_amp >> 3;
+				}
+				if (!HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin) || ui32_hall_events != ui32_halls || ui8_overcurrent) {
+					ui8_faults = 0;
+					goto phase_end;
+				}
+			}
+			{
+				uint16_t ui16_hi = 0, ui16_lo = 65535;
+				for (k = 0; k < 3; k++) {
+					if (ui16_max[k] > ui16_hi) ui16_hi = ui16_max[k];
+					if (ui16_max[k] < ui16_lo) ui16_lo = ui16_max[k];
+				}
+				if (ui16_hi < 20 || ui16_lo * 4 < ui16_hi) ui8_faults |= 1 << ui8_axis;
+			}
+		}
+	phase_end:
+		ui8_tone_on = 0;
+		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		HAL_Delay(2);
+		ui8_phase_fault = ui8_faults;
+		if (ui8_faults) {
+			ui8_overcurrent = 1;
+			ui8_oc_trips = 255;
+		}
+	}
+#endif
 
 	// ---- motor parameter identification: a temporary firmware of the setup apps (sensorless motors) ----
 	// The app flashes this build, writes ui8_setup_cmd = 2, reads the results, saves them in the settings and
@@ -3720,7 +3792,8 @@ detect_end:
 				}
 #endif
 				// Electrical rpm. Use absolute speed for either motor direction.
-				if (i32_fw_step16 && RS.fw_erpm) {
+				// RPM limit applies whenever it is set, with field weakening on or off.
+				if (RS.fw_erpm) {
 					// The 16 ms filter lags on acceleration. Use the faster
 					// tracker only after the observer has taken over.
 					int32_t rate = i32_dtheta >> 8;

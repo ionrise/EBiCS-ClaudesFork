@@ -19,10 +19,10 @@ jobs:
         with:
           fetch-depth: 0   # firmware version from git describe
 
-      # same compiler as System Workbench (Ac6) on the desktop: identical code size
+      # Hall 1.6 and later need -Oz to fit. GCC 7 rejects that flag.
       - uses: carlosperate/arm-none-eabi-gcc-action@v1
         with:
-          release: '7-2018-q2'
+          release: '14.2.Rel1'
 
       - uses: actions/setup-python@v5
         with:
@@ -81,7 +81,7 @@ jobs:
 
       - uses: carlosperate/arm-none-eabi-gcc-action@v1
         with:
-          release: '7-2018-q2'
+          release: '14.2.Rel1'
 
       - uses: actions/setup-python@v5
         with:

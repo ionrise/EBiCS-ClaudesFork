@@ -1,5 +1,10 @@
 # EBiCS-ClaudesFork
 
+> **IONRISE Hall 1.8 experimental** · [Build and test notes](LISHUI.md) · [Firmware, profile and bench results](firmware/lishui-1.8) · [LCD8H 1.6](https://github.com/ionrise/iondisp-LCD8H/tree/bench/lcd8h-1.6)
+>
+> The test image has a 29.982 A drive vector cap and immediate protection above 989 ADC counts. Field weakening and regeneration are off in the supplied profile. No on-road validation.
+
+
 > **IONRISE Hall 1.4 is a bench build.** See the [target notes](LISHUI.md) before installation. Field weakening is disabled on this board. Older descriptions of coasting and speed limits below apply to other builds.
 
 **Open source firmware and easy setup tools for Lishui and Kunteng e-bike controllers.**
@@ -122,6 +127,8 @@ the raw ADC value and the motor temperature for tuning.
   mode: PAS, throttle, walk assist, display and VESC commands.
 - Both ramps use the same width, *Soft voltage ramp width* (default 1.0 V). Battery bars follow the two voltages.
 
+**RPM limit** (basic settings *Wheel & speed*, electrical RPM, 0 selects 10800 on Hall 1.8): drive torque tapers to zero at this electrical speed with field weakening on or off. Electrical RPM = motor RPM × pole pairs. It cannot brake an overspeeding wheel.
+
 **Field weakening** (advanced settings *Field weakening: ...*, off by default): more top speed once the battery
 voltage is used up. Like VESC it adds a negative d current, but closed loop: the firmware keeps the voltage the
 current controllers ask for at *voltage use* (default 90 %) of the maximum and moves the d current, at most *max
@@ -167,6 +174,7 @@ offers to install them). Not tested on a real KT controller yet: test with the w
   calibration is needed. Every note uses the next phase axis (A, B, C) and the phase currents are checked: an
   open phase wire or a dead MOSFET is reported (live view "Motor phases") and the motor stays off until the
   next power-up. Lishui: setting "Startup melody volume" (% of the phase current, 0 = off, default 50).
+  The IONRISE Hall build leaves the melody out (`ION_STARTUP_MELODY`, default 0) and still runs the phase test.
   Kunteng: "Startup melody + phase test" on/off (half of the phase current limit, max 7 A). The brake or
   turning the wheel stops it.
 - **Hall calibration starts backwards** (Lishui: backwards as set by "Reverse motor direction"): a geared hub's
@@ -473,7 +481,7 @@ specification (APT, KDS ...) are not supported.
 
 *Original upstream README below.*
 
-This project has reached a certain maturity, use is always at your own risk. The authors do not accept any liability for damage to property or personal injury!  
+This project has reached a certain maturity, use is always at your own risk. The authors do not accept any liability for damage to property or personal injury!
 
 The [master]([https://github.com/ShalokShalom/EBiCS_Firmware/wiki](https://github.com/EBiCS/EBiCS_Firmware/tree/master) branch supports sensored motors, Bafang-, Kunteng- Kingmeter-Displays, and debugging.
 
@@ -481,7 +489,7 @@ User-specific settings can be done in a user-friendly GUI.
 
 Throttle, torque-simulation, and torque-sensor modes are available.
 
-The [sensorless_VESC](https://github.com/EBiCS/EBiCS_Firmware/tree/Sensorless_VESC) branch has adapted the VESC's sensorless control. It was recently optimized for a Fischer ETH 1606 bike. 
+The [sensorless_VESC](https://github.com/EBiCS/EBiCS_Firmware/tree/Sensorless_VESC) branch has adapted the VESC's sensorless control. It was recently optimized for a Fischer ETH 1606 bike.
 Of course, it will work with other motors, too.
 
 A short tutorial can be found in the [Wiki](https://github.com/EBiCS/EBiCS_Firmware/wiki).

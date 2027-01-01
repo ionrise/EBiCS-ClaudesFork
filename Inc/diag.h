@@ -17,6 +17,7 @@
 #define DIAG_H_
 
 #include <stdint.h>
+#include "lishui_target.h"
 
 enum {
 	DIAG_EV_POWER_ON = 1,     // value: 0
@@ -74,19 +75,35 @@ enum { SCOPE_OFF, SCOPE_ARMED, SCOPE_TRIGGERED, SCOPE_DONE };
 
 extern diag_log_t diag_log;
 extern diag_max_t diag_max;
+#if ION_DIAG_POLL
 extern volatile uint16_t ui16_stack_used;
+#endif
+#if ION_SCOPE
 extern int16_t i16_scope[SCOPE_N][4];
 extern volatile uint8_t ui8_scope_cmd;    // SWD: 1 = arm, 2 = trigger now, 3 = stop
 extern volatile uint8_t ui8_scope_state;  // SCOPE_*
 extern volatile uint8_t ui8_scope_decim;  // SWD: sample every n-th FOC cycle (1 = 16 ms for the buffer, 16 = 0.26 s)
 extern volatile uint8_t ui8_scope_cause;  // DIAG_EV_* of the trigger, 0xFF = SWD
 extern volatile uint16_t ui16_scope_pos;  // oldest sample when done; the trigger is SCOPE_N / 4 after it
+#endif
 
 void diag_init(uint8_t reset_cause);      // 0 power-up / pin reset, 1 watchdog, 2 software reset
 void diag_event(uint8_t code, int16_t value);
-void diag_stack_paint(void);              // first thing in main()
 void diag_poll(void);                     // main loop: scope commands, stack check (1 s)
+#if ION_DIAG_POLL
+void diag_stack_paint(void);              // first thing in main()
+#else
+static inline void diag_stack_paint(void) {}
+#endif
+#if ION_SCOPE
 void scope_sample(int16_t a, int16_t b, int16_t c, int16_t d);   // FOC interrupt
 void scope_trigger(uint8_t cause);
+#else
+static inline void scope_sample(int16_t a, int16_t b, int16_t c, int16_t d)
+{
+	(void) a; (void) b; (void) c; (void) d;
+}
+static inline void scope_trigger(uint8_t cause) { (void) cause; }
+#endif
 
 #endif /* DIAG_H_ */

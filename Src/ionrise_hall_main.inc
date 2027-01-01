@@ -230,9 +230,9 @@ volatile uint8_t ui8_setup_hall_spread = 0;
 // field weakening (runPIcontrol): negative Id setpoint (internal current units, live data), its ramp state,
 // the ramp step per FOC cycle, the voltage the current controllers ask for (before the limit, low pass x16)
 __attribute__((used)) volatile int32_t i32_fw_id = 0;
-// A rejected rolling start must not become a delayed start.
+// Kept so a coasting start can clear the old latch. A moving rotor is started from the live Hall angle.
 static uint8_t restart_blocked;
-#define BENCH_ERPM 10800u
+#define BENCH_ERPM 30000u
 extern volatile uint16_t ui16_ticks_since_hall;
 static volatile uint8_t hall_overspeed;
 // Independent six-sector period. Ignore partial turns after a pause.
@@ -248,6 +248,8 @@ static void hall_speed_guard(uint16_t dt) {
     }
 }
 static int32_t i32_u_demand16 = 0;
+// 38 mA/count. Use at least 8000 PWM periods for full ramp.
+static int fw_ramp;
 // electrical angle advance per FOC cycle (q31), low pass 1/256 (16 ms), every cycle: for the PWM delay compensation
 // (FOC.c) and the complex vector current controller (runPIcontrol)
 int32_t i32_dtheta = 0;
@@ -316,9 +318,14 @@ __attribute__((used)) volatile uint8_t ui8_limit_flags = 0;     // why the curre
 __attribute__((used)) volatile uint8_t ui8_int_temp_calibrated = 0; // controller (MCU) temperature calibrated: its derating is active
 __attribute__((used)) volatile uint8_t ui8_obs_measured = 0;   // sensorless: observer values from a motor detect (EEPROM) in use
 volatile uint8_t ui8_stall_limited = 0;       // 1 = current limited because the motor does not turn
-volatile int16_t trip_adc[5];
+volatile int16_t trip_adc[6];
+static uint8_t adc_three;                     // the coming sample reads all three phases
+static uint8_t adc_sum_bad;                   // consecutive readings with an impossible phase current sum
+// Bench diagnostics over SWD: lowest raw reading of the left out phase (amplifier floor), largest phase
+// current sum, largest difference between the two ADC2 readings of one PWM cycle, rejected ADC2 readings.
+__attribute__((used)) volatile uint16_t adc_floor = 4095, adc_sum_max, adc_pair_max, adc_rejected;
 int16_t i16_oc_limit = 1950;                  // phase current trip level in ADC counts
-static uint8_t ui8_oc_count = 0;
+
 // overcurrent trip capture for live data: u_q, u_d, phase 1, phase 2, CCR1..3, PWM cycles since switch-on, setup state
 volatile int16_t i16_oc_capture[9];
 // First three trips. ADC, filtered throttle, mapped request and effective PI target.
@@ -431,7 +438,11 @@ uint32_t isqrt32(uint32_t x);
 static void set_inj_channel(char state);
 void get_standstill_position();
 void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta);
+#if ION_STARTUP_MELODY
 static void play_melody(void);
+#else
+static void phase_test(void);
+#endif
 static void learn_fail(void) {
     CLEAR_BIT(TIM1->BDTR,TIM_BDTR_MOE);
     ui8_setup_cmd=ui8_KV_detect_flag=0;
@@ -718,17 +729,15 @@ int main(void)
 
 	//runtime settings: block written by the Android setup app, or the config.h values
 	settings_load();
-	// This board has only about 1011 negative ADC counts on phase A.
-    if (RS.ph_current_max > 973) RS.ph_current_max=973;
-    RS.fw_current_max=0; // Locked until rotor rating and pole count are verified.
-    if (!RS.fw_erpm || RS.fw_erpm>BENCH_ERPM) RS.fw_erpm=BENCH_ERPM;
-    i16_oc_limit = (RS.ph_current_max * 3) / 2;
-    if (i16_oc_limit < 500) i16_oc_limit = 500;
-    if (i16_oc_limit > 989) i16_oc_limit = 989;
+    if (RS.ph_current_max > ION_PHASE_MAX) RS.ph_current_max=ION_PHASE_MAX;
+    if (RS.fw_current_max>315) RS.fw_current_max=315;
+    if (!RS.fw_erpm) RS.fw_erpm=10800;
+    if (RS.fw_erpm>BENCH_ERPM) RS.fw_erpm=BENCH_ERPM;
     // current ramp: full phase current in current_ramp_ms (FOC runs at 15779 Hz, ~16 cycles per ms; 32 bit math:
 	// a 64 bit division here pulled in ~1 KB of library code)
 	i32_ramp_step16 = (RS.current_ramp_ms > 0) ? (int32_t)(((uint32_t)RS.ph_current_max << 16) / ((uint32_t)RS.current_ramp_ms * 16)) : 0;
 	if (RS.current_ramp_ms > 0 && i32_ramp_step16 < 1) i32_ramp_step16 = 1;
+	i16_oc_limit = current_trip(&RS);
 	settings_seal();
     ui16_throttle_offset = RS.throttle_offset;
 	i8_direction = RS.reverse;
@@ -882,12 +891,19 @@ int main(void)
 
 	HAL_Delay(500); //wait for stable conditions
 
-	for(i=0;i<32;i++){
+	uint16_t b_min=4095,b_max=0;
+    for(i=0;i<32;i++){
 		while(!ui8_adc_regular_flag && !drive_fault){}
         if(drive_fault) break;
 		boot_temp_counts+=adcData[7];
+        // With the bridge off, the injected sample at the PWM trigger reads 0 on this board.
+        // The regular scan still sees the amplifier zero, about 1012 / 1041 / 1064 counts.
         temp1+=adcData[2]; //Phasecurrent 1 offset
-		temp2+=adcData[3]; //Phasecurrent 2 offset
+		// Trim a high and a low outlier only in startup zero calibration.
+        uint16_t b_sample=adcData[3];
+        if (b_sample<b_min) b_min=b_sample;
+        if (b_sample>b_max) b_max=b_sample;
+        temp2+=b_sample;
 		temp3+=adcData[4]; //Phasecurrent 3 offset
 		temp4+=adcData[1]; //Throttle Offset
 		temp5+=adcData[6]; //Torque Offset on AD1
@@ -896,12 +912,12 @@ int main(void)
 	}
 	boot_temp_counts=(boot_temp_counts+16)>>5;
     ui16_ph1_offset=temp1>>5;
-	ui16_ph2_offset=temp2>>5;
+	ui16_ph2_offset=drive_fault ? 0 : (temp2-b_min-b_max+15)/30;
 	ui16_ph3_offset=temp3>>5;
-    // Leave the 17-count rail guard intact for both polarities.
-    if ((unsigned)(ui16_ph1_offset-1006)>2083 ||
-        (unsigned)(ui16_ph2_offset-1006)>2083 ||
-        (unsigned)(ui16_ph3_offset-1006)>2083) drive_fault=2;
+    // The accepted zero range leaves 35 A to the lower and the whole trip range to the upper rail guard.
+    if ((unsigned)(ui16_ph1_offset-990)>ION_ADC_HIGH-ION_TRIP_MAX-990 ||
+        (unsigned)(ui16_ph2_offset-990)>ION_ADC_HIGH-ION_TRIP_MAX-990 ||
+        (unsigned)(ui16_ph3_offset-990)>ION_ADC_HIGH-ION_TRIP_MAX-990) drive_fault=2;
 	// Never learn held throttle as the idle position.
 	if ((temp4 >> 5) >= 600 && (temp4 >> 5) <= RS.throttle_offset + 15)
 		ui16_throttle_offset=(temp4>>5)+5;
@@ -1066,7 +1082,13 @@ int main(void)
 
 	get_standstill_position();
 
-	if (!drive_fault && MS.int_Temperature < CONTROLLER_TEMPERATURE_THRESHOLD && !(ui32_reset_csr & RCC_CSR_SFTRSTF)) play_melody();
+	if (!drive_fault && MS.int_Temperature < CONTROLLER_TEMPERATURE_THRESHOLD && !(ui32_reset_csr & RCC_CSR_SFTRSTF)) {
+#if ION_STARTUP_MELODY
+		play_melody();
+#else
+		phase_test();
+#endif
+	}
 
 	//	init_watchdog();
 
@@ -1517,7 +1539,8 @@ int main(void)
 				int32_t i32_sp_abs = MS.i_q_setpoint < 0 ? -MS.i_q_setpoint : MS.i_q_setpoint;
 				if (!ui8_turning && i32_sp_abs > (RS.ph_current_max >> 1)) {
 					if (!ui32_stall_since) ui32_stall_since = HAL_GetTick() | 1;
-					else if (HAL_GetTick() - ui32_stall_since > 3000) ui8_stall_limited = 1;
+					// 50 A heats as much in 1.1 s as 30 A in 3 s.
+					else if (HAL_GetTick() - ui32_stall_since > (i32_sp_abs > ION_PHASE_HIGH_DUTY ? 1080 : 3000)) ui8_stall_limited = 1;
 				}
 				else {
 					ui32_stall_since = 0;
@@ -1619,10 +1642,14 @@ int main(void)
 				q31_i_q_fil = q31_i_d_fil = 0;
 				ui16_moe_cycles = 0;
 #endif
-				// Bridge already off: never apply a guessed back-EMF vector at speed.
-                // Recheck the capture flag under the same lock as MOE.
-                if (ui16_ticks_since_hall<=1000 || (TIM2->SR & TIM_SR_CC1IF)) {
-                    if (!ui8_KV_detect_flag) restart_blocked=1;
+				// A Hall capture that has not run yet would start from the previous sector.
+                // Retry on the next control pass. Do not latch the throttle off.
+                if (TIM2->SR & TIM_SR_CC1IF) {
+                    __enable_irq();
+                    continue;
+                }
+                // KV measurement still needs a stopped rotor.
+                if (ui8_KV_detect_flag && ui16_ticks_since_hall<=1000) {
                     MS.i_q_setpoint=0;
                     __enable_irq();
                     continue;
@@ -1630,12 +1657,21 @@ int main(void)
                 speed_PLL(0,0,0);
                 PI_iq.integral_part=PI_iq.out=0;
                 MS.u_q=MS.u_d=0;
-                i32_u_demand16=0; hall_overspeed=0;
-                ui8_oc_count = 0;
+                fw_ramp=0; i32_u_demand16=0;
+
 				// Before releasing MOE, seed the rotor from the actual Hall sector.
 				// Never wait inside the start path. One FOC tick is 63.375 us.
-				i8_recent_rotor_direction=i8_direction*i8_reverse_flag*sign(MS.i_q_setpoint);
-				{
+				// A wheel that is already turning, including backwards, keeps the
+				// Hall period and direction. Current and voltage still start at zero.
+				if (ui16_ticks_since_hall<=1000) {
+					ui8_hall_state = GPIOA->IDR & 7;
+					if (!ui8_hall_state || ui8_hall_state == 7) {
+						__enable_irq();
+						continue;
+					}
+				} else {
+					hall_overspeed=0;
+					i8_recent_rotor_direction=i8_direction*i8_reverse_flag*sign(MS.i_q_setpoint);
 					__HAL_TIM_SET_COUNTER(&htim2,0);
 					ui16_timertics=20000;
 					get_standstill_position();
@@ -1832,7 +1868,6 @@ int main(void)
 	{
 
 		ADC_MultiModeTypeDef multimode;
-		ADC_InjectionConfTypeDef sConfigInjected;
 		ADC_ChannelConfTypeDef sConfig;
 
 		/**Common config
@@ -1860,21 +1895,9 @@ int main(void)
 			_Error_Handler(__FILE__, __LINE__);
 		}
 
-		/**Configure Injected Channel
-		 */
-		sConfigInjected.InjectedChannel = ADC_CHANNEL_4;
-		sConfigInjected.InjectedRank = ADC_INJECTED_RANK_1;
-		sConfigInjected.InjectedNbrOfConversion = 1;
-		sConfigInjected.InjectedSamplingTime = ADC_SAMPLETIME_1CYCLE_5;
-		sConfigInjected.ExternalTrigInjecConv = ADC_EXTERNALTRIGINJECCONV_T1_CC4; // Hier bin ich nicht sicher ob Trigger out oder direkt CC4
-		sConfigInjected.AutoInjectedConv = DISABLE; //muÃ aus sein
-		sConfigInjected.InjectedDiscontinuousConvMode = DISABLE;
-		sConfigInjected.InjectedOffset = ui16_ph1_offset;//1900;
-		HAL_ADC_Stop(&hadc1); //ADC muÃ gestoppt sein, damit Triggerquelle gesetzt werden kann.
-		if (HAL_ADCEx_InjectedConfigChannel(&hadc1, &sConfigInjected) != HAL_OK)
-		{
-			_Error_Handler(__FILE__, __LINE__);
-		}
+		// Injected group: triggered by TIM1 CC4, 1.5 cycle sampling (reset value), sequence from set_inj_channel().
+		HAL_ADC_Stop(&hadc1); // the trigger source needs a stopped ADC
+		MODIFY_REG(ADC1->CR2, ADC_CR2_JEXTSEL, ADC_CR2_JEXTSEL_0);
 
 		/**Configure Regular Channel
 		 */
@@ -1894,7 +1917,6 @@ int main(void)
 	static void MX_ADC2_Init(void)
 	{
 
-		ADC_InjectionConfTypeDef sConfigInjected;
 
 		/**Common config
 		 */
@@ -1910,21 +1932,9 @@ int main(void)
 			_Error_Handler(__FILE__, __LINE__);
 		}
 
-		/**Configure Injected Channel
-		 */
-		sConfigInjected.InjectedChannel = ADC_CHANNEL_5;
-		sConfigInjected.InjectedRank = ADC_INJECTED_RANK_1;
-		sConfigInjected.InjectedNbrOfConversion = 1;
-		sConfigInjected.InjectedSamplingTime = ADC_SAMPLETIME_1CYCLE_5;
-		sConfigInjected.ExternalTrigInjecConv = ADC_INJECTED_SOFTWARE_START;
-		sConfigInjected.AutoInjectedConv = DISABLE;
-		sConfigInjected.InjectedDiscontinuousConvMode = DISABLE;
-		sConfigInjected.InjectedOffset = ui16_ph2_offset;//	1860;
-		if (HAL_ADCEx_InjectedConfigChannel(&hadc2, &sConfigInjected) != HAL_OK)
-		{
-			_Error_Handler(__FILE__, __LINE__);
-		}
-
+		// The slave of the injected simultaneous mode needs the software trigger selected.
+		SET_BIT(ADC2->CR2, ADC_CR2_JEXTSEL);
+		set_inj_channel(1); // raw readings, the zero offsets are not known yet
 	}
 	/* TIM1 init function */
 	static void MX_TIM1_Init(void)
@@ -2244,11 +2254,14 @@ int main(void)
 	/* USER CODE BEGIN 4 */
 
 	// Duplicate bus and throttle in reverse order. Check the internal reference too.
+// Battery ADC window follows the configured pack so 13S/14S voltages pass.
+// Below 20 V or more than 8 V above full charge is treated as a broken reading.
 static int valid_frame(const volatile uint16_t *f)
 {
+    unsigned v = f[0];
     return f[8]>=1300 && f[8]<=1690 && f[7]>=1200 && f[7]<=2200 &&
-           f[0]>=800 && f[0]<=1800 &&
-           (unsigned)(f[1]-f[9]+96)<=192 && (unsigned)(f[0]-f[10]+96)<=192;
+           v>=800 && v * (unsigned)CAL_V <= (unsigned)RS.battery_voltage_max + 8000u &&
+           (unsigned)(f[1]-f[9]+96)<=192 && (unsigned)(v-f[10]+96)<=192;
 }
 // TIM3 owns this DMA transfer. Never reuse an incomplete sequence.
 static void adc_scan(void)
@@ -2270,6 +2283,14 @@ static void adc_scan(void)
         }
         if (DMA1_Channel1->CNDTR || !valid_frame(adc_frame)) goto failed;
         for (unsigned i=0; i<9; ++i) adcData[i]=adc_frame[i];
+        // CH5 regular zero calibration only. JDR1 rail and phase trips stay raw.
+        static uint16_t b1,b2;
+        uint16_t b=adc_frame[3];
+        if (adc_good>=2) {
+            uint16_t lo=b1<b2?b1:b2, hi=b1>b2?b1:b2;
+            adcData[3]=b<lo?lo:b>hi?hi:b;
+        }
+        b2=b1; b1=b;
         ++adc_good;
         HAL_ADC_ConvCpltCallback(&hadc1);
     }
@@ -2342,6 +2363,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
 	//injected ADC
 
+	static uint8_t adc_rail(int value, uint32_t zero) {
+        return value + zero - ION_ADC_LOW > ION_ADC_HIGH - ION_ADC_LOW;
+    }
+
 	void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc)
 	{
 		//for oszi-check of used time in FOC procedere
@@ -2378,12 +2403,30 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 				drive_trace[5]=ui16_moe_cycles;
 			}
 			// Keep both physical readings for rail detection BEFORE reconstructing the third.
-            int16_t x = (int16_t) ADC1->JDR1, y = (int16_t) ADC2->JDR1;
-            uint8_t rail = (uint32_t)(x + ADC1->JOFR1 - 17u) > 4061u ||
-                           (uint32_t)(y + ADC2->JOFR1 - 17u) > 4061u;
+            int x = (int16_t) ADC1->JDR1, y = (int16_t) ADC2->JDR1;
+            int again = (int16_t) ADC2->JDR2, left = (int16_t) ADC1->JDR2;
+            // ADC2 converts its phase twice, 1.3 us apart. The motor inductance allows about 0.4 A in this
+            // time: one reading at the rail next to a valid one is a disturbance, both are a real limit.
+            uint8_t first = adc_rail(y, ADC2->JOFR1), second = adc_rail(again, ADC2->JOFR1);
+            uint8_t rail = adc_rail(x, ADC1->JOFR1) || (first && second);
+            uint16_t pair = y > again ? y - again : again - y;
+            if (pair > adc_pair_max) adc_pair_max = pair;
+            if (first != second) { adc_rejected++; if (first) y = again; }
+            else y = (y + again) >> 1;
+            // The third shunt is valid while all low sides conduct. The reconstruction has to agree with it.
+            // At its lower rail the left out phase only tells that the real current is at least this high.
+            if (adc_three && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
+                int sum = x + y + left, raw = left + ADC1->JOFR2;
+                if (raw < adc_floor) adc_floor = raw;
+                if (sum < 0) sum = -sum;
+                else if (raw < ION_ADC_LOW) sum = 0;
+                if (sum > adc_sum_max) adc_sum_max = sum;
+                if (sum <= ION_SUM_MAX) adc_sum_bad = 0;
+                else if (++adc_sum_bad >= 4) rail = 2;
+            } else adc_sum_bad = 0;
             i16_ph1_current = MS.char_dyn_adc_state == 2 ? -x-y : x;
             i16_ph2_current = MS.char_dyn_adc_state == 3 ? -x-y : y;
-            //software overcurrent trip: a phase current above the limit for 4 FOC cycles in a row switches the PWM off
+            //Immediate raw rail and phase trip, including reconstructed current.
 			//(the hardware break input is not used on this board)
 			{
 				int16_t i16_a = i16_ph1_current < 0 ? -i16_ph1_current : i16_ph1_current;
@@ -2393,7 +2436,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 				if (i16_b > i16_a) i16_a = i16_b;
 				if (i16_c > i16_a) i16_a = i16_c;
 				if ((rail || i16_a > i16_oc_limit) && READ_BIT(TIM1->BDTR, TIM_BDTR_MOE)) {
-					if (rail || i16_a > 989 || ++ui8_oc_count >= 4) {
+					{ // VESC abs over-current, or ADC rail
 						CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 						if (ui8_oc_trips < 3) {
 							volatile int16_t *p = i16_oc_input[ui8_oc_trips];
@@ -2403,7 +2446,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 						}
 						trip_adc[0]=x; trip_adc[1]=y;
                         trip_adc[2]=MS.char_dyn_adc_state;
-                        trip_adc[3]=TIM1->CCR4; trip_adc[4]=rail;
+                        trip_adc[3]=TIM1->CCR4; trip_adc[4]=rail; trip_adc[5]=left;
                         i16_oc_capture[0] = MS.u_q; i16_oc_capture[1] = MS.u_d;
 						i16_oc_capture[2] = i16_ph1_current; i16_oc_capture[3] = i16_ph2_current;
 						i16_oc_capture[4] = TIM1->CCR1; i16_oc_capture[5] = TIM1->CCR2; i16_oc_capture[6] = TIM1->CCR3;
@@ -2412,11 +2455,11 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 						q31_t_Battery_Current_accumulated = 0; //runPIcontrol stops with the PWM: no stale current/power shown
 						MS.Battery_Current = 0;
 						if (ui8_oc_trips < 255) ui8_oc_trips++;
-						ui8_oc_count = 0;
+
 						scope_trigger(DIAG_EV_OVERCURRENT);
 					}
 				}
-				else ui8_oc_count = 0;
+
 			}
 
 			__disable_irq(); //ENTER CRITICAL SECTION!!!!!!!!!!!!!
@@ -2517,7 +2560,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 				//PWM off: nothing stale at the next switch-on (field weakening, current controllers). PI_control() resets
 				//itself only when it runs, and it doesn't run while the PWM is off: after coasting off at full speed the
 				//next start (throttle or hall autodetect) put the old full speed voltage on a stopped motor -> overcurrent
-				i32_u_demand16 = 0;
+				i32_u_demand16 = 0; fw_ramp=0; i32_fw_id=0;
 				PI_iq.integral_part = 0; PI_iq.out = 0;
 				PI_id.integral_part = 0; PI_id.out = 0;
 				//zero voltage vector: the compare registers below are written every cycle, they kept the last pattern
@@ -2946,7 +2989,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 			return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
 	}
 
-	// Exclude the highest duty phase, also at sector boundaries.
+	// Choose the phase that is reconstructed. Above ION_THREE_DUTY the low side of the highest duty phase
+    // conducts too shortly to be sampled, so it has to be this one. Below, every phase can be sampled and the
+    // one with the most current into the motor is left out: only that direction has a short ADC range, and
+    // the two sampled phases then carry at most half the vector whatever the angle between voltage and current.
     static void dyn_adc_state(void){
         uint16_t a=switchtime[0], b=switchtime[1], c=switchtime[2];
         uint16_t high=a>b?a:b, second=a>b?b:a;
@@ -2956,50 +3002,29 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
             if(c>second) second=c;
             MS.char_dyn_adc_state=a>b?2:3;
         }
+        adc_three = high<=ION_THREE_DUTY;
+        if (adc_three) {
+            int ia=i16_ph1_current, ib=i16_ph2_current, ic=-ia-ib;
+            if (ia<-300 && ia<=ib && ia<=ic) MS.char_dyn_adc_state=2;
+            else if (ib<-300 && ib<=ic) MS.char_dyn_adc_state=3;
+            else if (ic<-300) MS.char_dyn_adc_state=1;
+        }
         // Near the peak, move between edges only with clearance on both sides.
         TIM1->CCR4=(high>1800 && high-second>=700) ? (high+second)/2 : TRIGGER_DEFAULT;
     }
 
+    // Two ranks: ADC1 reads a sampled phase, then the left out one. ADC2 reads the other sampled phase twice.
     static void set_inj_channel(char state){
-		switch (state)
-		{
-		case 1: //Phase C at high dutycycles, read current from phase A + B
-		{
-			ADC1->JSQR=0b00100000000000000000; //ADC1 injected reads phase A JL = 0b00, JSQ4 = 0b00100 (decimal 4 = channel 4)
-			ADC1->JOFR1 = ui16_ph1_offset;
-			ADC2->JSQR=0b00101000000000000000; //ADC2 injected reads phase B, JSQ4 = 0b00101, decimal 5
-			ADC2->JOFR1 = ui16_ph2_offset;
+        static const uint8_t order[3][3]={{0,1,2},{2,1,0},{0,2,1}}; // phases A, B, C on channels 4, 5, 6
+        const uint8_t *k=order[state-1];
+        uint16_t zero[3]={ui16_ph1_offset,ui16_ph2_offset,ui16_ph3_offset};
+        ADC1->JSQR=ADC_JSQR_JL_0 | (k[0]+4u)<<10 | (k[2]+4u)<<15;
+        ADC1->JOFR1=zero[k[0]];
+        ADC1->JOFR2=zero[k[2]];
+        ADC2->JSQR=ADC_JSQR_JL_0 | (k[1]+4u)*0x8400u;
+        ADC2->JOFR1=ADC2->JOFR2=zero[k[1]];
+    }
 
-
-		}
-		break;
-		case 2: //Phase A at high dutycycles, read current from phase C + B
-		{
-			ADC1->JSQR=0b00110000000000000000; //ADC1 injected reads phase C, JSQ4 = 0b00110, decimal 6
-			ADC1->JOFR1 = ui16_ph3_offset;
-			ADC2->JSQR=0b00101000000000000000; //ADC2 injected reads phase B, JSQ4 = 0b00101, decimal 5
-			ADC2->JOFR1 = ui16_ph2_offset;
-
-
-		}
-		break;
-
-		case 3: //Phase B at high dutycycles, read current from phase A + C
-		{
-			ADC1->JSQR=0b00100000000000000000; //ADC1 injected reads phase A JL = 0b00, JSQ4 = 0b00100 (decimal 4 = channel 4)
-			ADC1->JOFR1 = ui16_ph1_offset;
-			ADC2->JSQR=0b00110000000000000000; //ADC2 injected reads phase C, JSQ4 = 0b00110, decimal 6
-			ADC2->JOFR1 = ui16_ph3_offset;
-
-
-		}
-		break;
-
-
-		}
-
-
-	}
 
     uint8_t brake_is_set(void) {
         return !HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin) || (uint16_mapped_BRAKE > 0);
@@ -3195,6 +3220,8 @@ detect_end:
 	// of it each. An open phase wire or a dead MOSFET is found before the ride: ui8_phase_fault, motor blocked.
 	// The voltage is adjusted so the peak current is melody_pct of the phase current (the coil impedance rises
 	// with the frequency). Brake, wheel movement or an overcurrent trip end it.
+	// ION_STARTUP_MELODY 0 keeps the same phase check on a short 1 kHz pulse per axis and drops the notes.
+#if ION_STARTUP_MELODY
 	static const uint8_t ui8_melody[][3] = { // note Hz/16 (0 = pause), length in 5 ms, volume in 1/8
 		{49, 20, 8}, {0, 6, 0}, {65, 20, 8}, {0, 6, 0}, {82, 68, 8}, {0, 14, 0}, {98, 14, 5}, {0, 5, 0}, {131, 60, 6}};
 
@@ -3266,6 +3293,67 @@ detect_end:
 			ui8_oc_trips = 255;
 		}
 	}
+#else
+	// Same open-phase check as the melody, without the notes. One 1 kHz pulse on each axis.
+	static void phase_test(void) {
+		static const int16_t i16_axis[3][2] = {{1024, 0}, {-512, 887}, {-512, -887}};
+		int32_t i32_target = RS.ph_current_max / 2;
+		int32_t i32_amp = 150;
+		uint32_t ui32_halls = ui32_hall_events;
+		uint8_t ui8_axis, k, ui8_faults = 0;
+		if (i32_target < 40) i32_target = 40;
+		i16_tone_amp = 0;
+		ui8_tone_on = 1;
+		SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		ui32_tone_step = 1000UL * 272196UL;
+		for (ui8_axis = 0; ui8_axis < 3; ui8_axis++) {
+			uint16_t ui16_max[3] = {0, 0, 0};
+			uint16_t t;
+			i16_tone_ca = i16_axis[ui8_axis][0];
+			i16_tone_sa = i16_axis[ui8_axis][1];
+			for (t = 0; t < 40; t++) {
+				int32_t i32_env = 256;
+				if (t < 5) i32_env = t * 51;
+				if (40 - t < 8) i32_env = (40 - t) * 32;
+				if (i32_amp > 1800) i32_amp = 1800;
+				i16_tone_amp = (int16_t) ((i32_amp * i32_env) >> 8);
+				HAL_Delay(1);
+				HAL_IWDG_Refresh(&hiwdg);
+				if ((t & 3) == 3 && i32_env == 256) {
+					uint16_t ui16_p = 0;
+					for (k = 0; k < 3; k++) {
+						if (ui16_tone_peak[k] > ui16_p) ui16_p = ui16_tone_peak[k];
+						if (ui16_tone_peak[k] > ui16_max[k]) ui16_max[k] = ui16_tone_peak[k];
+						ui16_tone_peak[k] = 0;
+					}
+					if (ui16_p < i32_target) i32_amp += (i32_amp >> 3) + 1;
+					else i32_amp -= i32_amp >> 3;
+				}
+				if (!HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin) || ui32_hall_events != ui32_halls || ui8_overcurrent) {
+					ui8_faults = 0;
+					goto phase_end;
+				}
+			}
+			{
+				uint16_t ui16_hi = 0, ui16_lo = 65535;
+				for (k = 0; k < 3; k++) {
+					if (ui16_max[k] > ui16_hi) ui16_hi = ui16_max[k];
+					if (ui16_max[k] < ui16_lo) ui16_lo = ui16_max[k];
+				}
+				if (ui16_hi < 20 || ui16_lo * 4 < ui16_hi) ui8_faults |= 1 << ui8_axis;
+			}
+		}
+	phase_end:
+		ui8_tone_on = 0;
+		CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+		HAL_Delay(2);
+		ui8_phase_fault = ui8_faults;
+		if (ui8_faults) {
+			ui8_overcurrent = 1;
+			ui8_oc_trips = 255;
+		}
+	}
+#endif
 
 	// ---- motor parameter identification: a temporary firmware of the setup apps (sensorless motors) ----
 	// The app flashes this build, writes ui8_setup_cmd = 2, reads the results, saves them in the settings and
@@ -3594,7 +3682,42 @@ detect_end:
 	}
 #endif
 
-	void runPIcontrol(){
+	static inline int fw_bus_ma(void) {
+    int ma=RS.fw_battery_current_max;
+    return ma>0 && ma<10000 ? ma : 10000;
+}
+static inline int fw_start(void) {
+    return (RS.fw_voltage_pct ? RS.fw_voltage_pct : 90) * _U_MAX / 100;
+}
+static int fw_control(int torque) {
+    int ticks=(RS.fw_ramp_ms ? RS.fw_ramp_ms : 500)*16;
+    if(ticks<8000) ticks=8000;
+    if (!MS.hall_angle_detect_flag || ui8_KV_detect_flag || MS.i_d_setpoint ||
+        (ui8_pid_state>=1 && ui8_pid_state<=3)) fw_ramp=0;
+    else {
+        int max=RS.fw_current_max;
+        if(max>RS.ph_current_max) max=RS.ph_current_max;
+        int u=i32_u_demand16>>4;
+        if (u<fw_start()-20 || (!torque && u<fw_start()) || ui16_ticks_since_hall>=1000) {
+            fw_ramp-=max;
+        } else if (u>fw_start() && torque && !brake_flag && !hall_overspeed &&
+                   (q31_t_Battery_Current_accumulated>>8)<=fw_bus_ma() && ui8_hall_edges>=2 && fw_ramp<max*ticks) fw_ramp+=max;
+        if(fw_ramp>max*ticks) fw_ramp=max*ticks;
+        if(fw_ramp<0 || !max) fw_ramp=0;
+    }
+    return fw_ramp/ticks;
+}
+void hall_scale_voltage(uint32_t q15) {
+    MS.u_q=MS.u_q*(int32_t)q15/32768;
+    MS.u_d=MS.u_d*(int32_t)q15/32768;
+    MS.u_abs=MS.u_abs*q15/32768;
+    if (MS.hall_angle_detect_flag && !(ui8_pid_state>=1 && ui8_pid_state<=3)) {
+        pi_track_voltage(&PI_iq,MS.u_q);
+        pi_track_voltage(&PI_id,-MS.u_d);
+    }
+}
+
+void runPIcontrol(){
 
 		// battery current from the active power P ~ u_q*i_q - u_d*i_d (firmware frame).
 		// 1 voltage unit * 1 current unit = 1/2341 A battery current (u = Vbat/3511 phase volts, P = 1.5*u*i).
@@ -3636,45 +3759,69 @@ detect_end:
 		q31_uq_abs_filtered -= q31_uq_abs_filtered>>8;
 		q31_uq_abs_filtered += (MS.u_q >= 0) ? MS.u_q : -MS.u_q;
 		int32_t i32_uq_abs = q31_uq_abs_filtered>>8;
-		ui8_BC_limit_flag=0;
-		if(i32_uq_abs > 20){
+		int fw=fw_control(i32_iq_setpoint);
+        i32_fw_id=-fw;
+        ui8_BC_limit_flag=0;
+        if(fw || i32_uq_abs > 20){
+            if(i32_uq_abs<20) i32_uq_abs=20;
 			//regen limit only while braking (like the old code): otherwise forward torque against a backwards
 			//rolling wheel (negative power) would be clamped to the regen limit, 0 A by default = no torque
 			int32_t i32_bat_limit = brake_flag ? RS.regen_current_max : MP.battery_current_max;
-			if(i32_bat_limit > 131000) i32_bat_limit = 131000; //keeps *16384 inside int32: 32 bit hardware division in the ISR
+			if(!brake_flag && (fw || (RS.fw_current_max && !ui8_KV_detect_flag &&
+                    MS.hall_angle_detect_flag && (i32_u_demand16>>4)>fw_start() && ui8_hall_edges>=2))) {
+                if(i32_bat_limit>fw_bus_ma()) i32_bat_limit=fw_bus_ma();
+                int ud=MS.u_d;
+                if(ud<0) ud=-ud;
+                int id=MS.i_d;
+                if(id<0) id=-id;
+                if(id<fw) id=fw;
+                i32_bat_limit -= (ud*id*266+16383)>>14;
+                int over=(q31_t_Battery_Current_accumulated>>8)-fw_bus_ma();
+                if(over>0) i32_bat_limit-=over;
+                int uq=MS.u_q;
+                if(uq<0) uq=-uq;
+                if(uq>i32_uq_abs) i32_uq_abs=uq;
+            }
+            if(i32_bat_limit > 131000) i32_bat_limit = 131000; //keeps *16384 inside int32: 32 bit hardware division in the ISR
 			if(i32_bat_limit < 0) i32_bat_limit = 0;
 			int32_t i32_iq_limit = (i32_bat_limit * 16384) / (7 * (int32_t)(CAL_I>>8) * i32_uq_abs);
 			if(i32_iq_setpoint > i32_iq_limit){ i32_iq_setpoint = i32_iq_limit; ui8_BC_limit_flag=1; }
 			if(i32_iq_setpoint < -i32_iq_limit){ i32_iq_setpoint = -i32_iq_limit; ui8_BC_limit_flag=1; }
 		}
 
-		// Bench firmware never requests weakening current.
+		// Reserve the larger of measured and commanded direct current.
         // Reserve current for measured Id even when FW is disabled. A zero
 		// Id target does not imply zero Id above the voltage ceiling.
 		if (MS.hall_angle_detect_flag &&
 				!(ui8_pid_state >= 1 && ui8_pid_state <= 3)) {
 			// Reserve margin below the peak trip for sampling ripple and Hall angle steps.
             int32_t r = RS.ph_current_max;
-            if (r>789) r=789; // 29.982 A trial, 37 A remains the absolute profile ceiling
+            // Full phase current only while every phase can be sampled. Fade to the high duty cap before that ends.
+            int32_t u=i32_u_demand16>>4;
+            if (MS.u_abs>u) u=MS.u_abs;
+            int32_t cap=ION_PHASE_HIGH_DUTY;
+            if (u<ION_U_HIGH) cap+=(ION_PHASE_MAX-ION_PHASE_HIGH_DUTY)*(ION_U_HIGH-u)/(ION_U_HIGH-ION_U_FULL);
+            if (r>cap) r=cap;
 			int32_t d = 0;
 #ifdef HYBRID
 			d = MS.i_d < 0 ? -MS.i_d : MS.i_d;
 #endif
 
-			int32_t limit = r;
+			if(d<fw) d=fw;
+            int32_t limit = r;
 			if (!brake_flag) {
 #ifdef HYBRID
 				// Leave voltage headroom. Taper drive continuously over
 				// 94..99% duty (FW gets room to reach its target first).
-				int32_t head = 1980 - (i32_u_demand16 >> 4);
+				int32_t head = (_U_MAX-20) - (i32_u_demand16 >> 4);
 				if (head < 100 && !ui8_KV_detect_flag) {
 					int32_t cap = head > 0 ? r * head / 100 : 0;
 					if (cap < limit) limit = cap;
 				}
 #endif
 				// Electrical rpm. Use absolute speed for either motor direction.
-				// Bench ceiling also applies with FW disabled. KV uses its own
-                // voltage endpoint and must never be capped into a stalled ramp.
+				// RPM limit / bench ceiling applies with field weakening on or off.
+                // KV uses its own voltage endpoint and must never be capped into a stalled ramp.
                 if (!ui8_KV_detect_flag) {
                     uint32_t ceiling=RS.fw_erpm;
                     if (!ceiling || ceiling>BENCH_ERPM) ceiling=BENCH_ERPM;
@@ -3726,7 +3873,7 @@ detect_end:
 
 		//Control id
 		PI_id.recent_value = MS.i_d;
-		PI_id.setpoint = MS.i_d_setpoint;
+		PI_id.setpoint = MS.i_d_setpoint-fw;
 		q31_u_d_temp = -PI_control(&PI_id); //control direct current to zero (or the field weakening current)
 
 		// complex vector current controller: the rotating frame couples the axes (u_d sees -w*L*i_q, u_q +w*L*i_d). With

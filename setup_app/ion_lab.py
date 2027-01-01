@@ -90,7 +90,7 @@ def acquire(st, cmd, decim, cal):
     for name, length in keys.items():
         a, n = sy.get(name, (0,0))
         if n != length or not 0x20000000 <= a <= 0x20002800-n:
-            raise ValueError("Missing scope or last_flashed.elf")
+            return "Oscilloscope is not in this firmware", decim, None, []
     verify(st, core.FLASHED_ELF)
     hybrid = "ui8_hyb_dbg" in sy
     def read(names):
@@ -193,7 +193,42 @@ def trip_ripple():
             for j,(a,b) in enumerate(zip(res,res[1:])) for i in range(8)]
 
 
-def simulate(v, phase, battery, auto=False, full_voltage=None, replay=False, legacy=False):
+# Idle calibration from the saved 38 mA/count Lishui board.
+OFFSETS = (1011,1040,1061)
+
+def board_sample(currents, switches, offsets=OFFSETS):
+    a,b,c = switches
+    state = 1 if c>=max(a,b) else (2 if a>b else 3)
+    pair = ((0,1),(2,1),(0,2))[state-1]
+    raw = [max(0,min(4095,offsets[i]-round(currents[i]*1000/38))) for i in pair]
+    x,y = (v-offsets[i] for v,i in zip(raw,pair))
+    return (-x-y if state==2 else x, -x-y if state==3 else y,
+            min(raw)<17 or max(raw)>4078, state)
+
+def oc_step(peak,rail,limit,count,trip=989):
+    # Hall 1.8 raw hardware rails and peak current are immediate.
+    return 0,"ADC rail" if rail else "Peak" if peak>min(989,trip) else ""
+
+def board_options(s):
+    if not core.hall_ion(s):
+        return None
+    _,values=core.settings_block_values(s)
+    return dict(trip=min(989,round((s.get("abs_current_a") or 48)*1000)//38),fw_current_max=values["fw_current_max"],fw_battery_ma=values["fw_battery_current_max"],
+                fw_pct=values["fw_voltage_pct"],fw_ramp_ms=values["fw_ramp_ms"],
+                fw_erpm=int(s.get("fw_erpm",0)) or 10800)
+
+def setup_model(limit,battery,volts,options):
+    opts=dict(options or {})
+    trip=opts.pop("trip",989)
+    cap=opts.pop("fw_erpm",0)
+    fw=ms.Firmware(limit,round(battery*1000),vbat_raw=round(volts*1000/ms.CAL_V),**opts)
+    fw.trip=trip
+    if options is not None:
+        fw.configure_hall(opts.get("fw_pct",90))
+    fw.fw_erpm=cap
+    return fw
+
+def simulate(v, phase, battery, auto=False, full_voltage=None, replay=False, legacy=False, options=None):
     """Fixed electrical speed, optional angle step, no hardware access."""
     r, l, flux = v['R']/1000, v['L']/1e6, v['Flux']/1000
     volts, hz = v['V'], v['Hz']
@@ -201,17 +236,19 @@ def simulate(v, phase, battery, auto=False, full_voltage=None, replay=False, leg
         raise ValueError("R/L is too high for the model integration step")
     p, i = mo_gains(r,l,max(volts,full_voltage or volts)) if auto else (int(v['Kp']),int(v['Ki']))
     limit = ms.amps_to_units(phase)
-    oc = max(500,min(1950,limit*3//2))
+    if options is not None:
+        limit=min(973,limit)
     if v['A'] > phase:
         raise ValueError("Current request exceeds profile phase limit")
-    fw = ms.Firmware(limit, round(battery*1000), vbat_raw=round(volts*1000/ms.CAL_V))
+    fw = setup_model(limit,battery,volts,options)
+    oc=fw.trip
     fw.tuned = True
     fw.vector_aw = not legacy
     fw.guard = not legacy
     motor = ms.Motor(r,l,flux,w=2*math.pi*hz)
     for pi in [fw.pi_iq, fw.pi_id]:
         pi.gp, pi.gi = p,i
-    start = min(ms.U_MAX,round(motor.w*flux*3511/volts))
+    start = min(fw.u_max,round(motor.w*flux*3511/volts))
     fw.pi_iq.integral = fw.pi_iq.out = start << fw.pi_iq.shift
     fw.dth_acc = round(hz*ms.TS*2**32)
     # The model starts already spinning. Seed the previous PWM vector as
@@ -231,18 +268,23 @@ def simulate(v, phase, battery, auto=False, full_voltage=None, replay=False, leg
     start_k = round((.05+ramp*.001)/ms.TS)
     end_k = start_k+len(ripple) if replay else round((.09+ramp*.001)/ms.TS)
     tracker = AngleTracker(ms.wrap32(2**31-fw.dth_acc), fw.dth_acc)
+    ramp16=0
     for k in range(-round(.035/ms.TS), end_k):
         t = k*ms.TS*1000
         request = min(target,(step*(k+1))>>16) if k >= 0 else 0
         currents = motor.phase_currents()
-        a,b = (ms.adc_counts(x,-1) for x in currents[:2])
+        a,b,rail,channel = board_sample(currents,fw.switchtime)
+        fw.hall_rpm=round(abs(motor.w)*30/math.pi)
         peak = max(abs(a),abs(b),abs(a+b))
-        count = count+1 if peak > oc else 0
+        count,cause=oc_step(peak,rail,limit,count,fw.trip)
+        if fw.hall_board and k>=0 and step:
+            ramp16=min(target<<16,ramp16+step)
+            request=ramp16>>16
         if k >= -round(.035/ms.TS):
             results.append(dict(ms=t, request=request*.038, Iq=fw.i_q*.038, Id=fw.i_d*.038,
-                                phase=max(map(abs,currents)), ADC=peak*.038, limit=oc*.038,
-                                battery=fw.battery_current/1000, duty=fw.u_abs/20))
-        if count >= 4:
+                                phase=max(map(abs,currents)), ADC=peak*.038, limit=oc*.038,cause=cause,pair=channel,weakening=-fw.fw_id*.038,command=fw.pi_iq.setpoint*.038,
+                                battery=fw.battery_current/1000, duty=100*fw.u_abs/fw.u_max))
+        if cause:
             trip = t
             break
         theta = ms.wrap32(int(motor.theta/math.pi*2**31)+2**31)
@@ -256,6 +298,8 @@ def simulate(v, phase, battery, auto=False, full_voltage=None, replay=False, leg
         fw.i_q_setpoint = request
         prev = fw.switchtime[:]
         fw.foc(a,b,theta)
+        if fw.hall_board and request!=fw.pi_iq.setpoint:
+            ramp16=fw.pi_iq.setpoint<<16
         x,y,z = ms.leg_voltages(prev,volts)
         motor.step((2*x-y-z)/3,(y-z)/math.sqrt(3),ms.TS)
     # Preserve the pre-trigger history even for trips before the step.
@@ -282,20 +326,31 @@ def scope376():
     return rate(rows[:16]), rate(rows[-16:])
 
 
-def run376(free=False, guard=True, bus=36, flux=11.06, inertia=4.8e-5, fw_settings=None):
+def run376(free=False, guard=True, bus=36, flux=11.06, inertia=4.8e-5, fw_settings=None, profile=None, inputs=None, reapply=False):
     """Hybrid 107/6, 28/18 A. Fit only the end of the imposed ramp to the scope.
     Free wheel uses estimated electrical inertia, no external load or imposed final speed.
     Hall angle is ideal during spin-up. Observer blend timing and offset are estimates.
     """
-    settings = dict(fw_settings or {})
-    erpm = settings.pop('fw_erpm',0)
-    fw = ms.Firmware(737,18000,vbat_raw=round(bus*40), **settings)
-    fw.fw_erpm = erpm
+    v=inputs or TRIP376
+    phase,bat,gains=737,18000,(107,6)
+    if profile is not None:
+        phase=min(973,ms.amps_to_units(profile["phase_current_a"]))
+        bat=round(profile["battery_current_a"]*1000)
+        gains=int(v["Kp"]),int(v["Ki"])
+        bus,flux=v["V"],v["Flux"]
+        if fw_settings is None:
+            fw_settings=board_options(profile)
+    fw=setup_model(phase,bat/1000,bus,fw_settings)
     fw.guard, fw.vector_aw, fw.tuned = guard, True, True
     for pi in (fw.pi_iq,fw.pi_id):
-        pi.gp,pi.gi = 107,6
-    motor = ms.Motor(.055,.000071,flux*.001,w=80*2*math.pi)
-    start = min(2000,round(motor.w*motor.lam*3511/bus))
+        pi.gp,pi.gi = gains
+    motor = ms.Motor(v["R"]/1000,v["L"]/1e6,flux*.001,w=80*2*math.pi)
+    if motor.R*ms.TS/(8*motor.L)>.5:
+        raise ValueError("R/L is too high for the model integration step")
+    ramp=int(v["Ramp"])
+    step=max(1,(phase<<16)//(ramp*16)) if ramp else phase<<16
+    ramp16=0
+    start = min(fw.u_max,round(motor.w*motor.lam*3511/bus))
     fw.pi_iq.integral = fw.pi_iq.out = start << 10
     fw.dth_acc = round(80*ms.TS*2**32)
     sine,cosine = ms.sin_cos_q31(ms.wrap32(2**31+(fw.dth_acc>>2)))
@@ -307,33 +362,49 @@ def run376(free=False, guard=True, bus=36, flux=11.06, inertia=4.8e-5, fw_settin
     ua = ub = th = oc = 0
     results = []
     trip = None
-    for k in range(15000 if free else 10600):
+    duration=15000 if free else 10600
+    if profile is not None and free:
+        duration=max(duration,round((.6+(ramp+fw.fw_ticks/16)/1000)/ms.TS))
+    for k in range(duration):
         if free:
             if k == 1600:
                 motor.J = inertia
+                # Reapply scenario has explicit drag equivalent to 1 A q current.
+                # A frictionless motor at the voltage ceiling may never slow.
+                if reapply:
+                    motor.load=1.5*motor.lam
         else:
             t = max(0,k-1600)*ms.TS
             hz = 80+(first-80)*t/.368 if t < .368 else first+(last-first)*(t-.368)/(48*8*ms.TS)
             motor.w = 2*math.pi*min(376,hz)
         currents = motor.phase_currents()
-        a,b = (ms.adc_counts(x,-1) for x in currents[:2])
+        a,b,rail,channel = board_sample(currents,fw.switchtime)
+        fw.hall_rpm=round(abs(motor.w)*30/math.pi)
         peak = max(abs(a),abs(b),abs(a+b))
-        oc = oc+1 if peak>1105 else 0
+        oc,cause=oc_step(peak,rail,phase,oc,fw.trip)
         stamp = (k-1500)*ms.TS*1000
         results.append(dict(ms=stamp, Hz=motor.w/(2*math.pi), request=fw.i_q_setpoint*.038,
                             command=fw.pi_iq.setpoint*.038, Iq=fw.i_q*.038, Id=fw.i_d*.038,
                             vector=.038*math.hypot(fw.i_d,fw.i_q), phase=max(map(abs,currents)),
-                            ADC=peak*.038, limit=1105*.038, battery=fw.battery_current/1000, duty=fw.u_abs/20))
-        if oc>=4:
+                            ADC=peak*.038, limit=fw.trip*.038,cause=cause,pair=channel,weakening=-fw.fw_id*.038, battery=fw.battery_current/1000, duty=100*fw.u_abs/fw.u_max))
+        if cause:
             trip = stamp
             break
         ideal = ms.wrap32(int(motor.theta/math.pi*2**31)+2**31)
         weight = max(0,min(256,k-1000))
         theta = ms.wrap32(ideal+((ms.wrap32(th-ideal)>>8)*weight))
-        fw.i_q_setpoint = max(0,min(737,((k-1500)*10062)>>16))
+        if profile is None:
+            fw.i_q_setpoint = max(0,min(737,((k-1500)*10062)>>16))
+        else:
+            released=reapply and duration//2<=k<duration//2+round(.12/ms.TS)
+            target=0 if k<1500 or released else min(phase,ms.amps_to_units(v["A"]))
+            ramp16=min(target<<16,ramp16+step)
+            fw.i_q_setpoint=ramp16>>16
         prev = fw.switchtime[:]
         fw.tracker_rate = track.speed if weight == 256 else 0
         fw.foc(a,b,theta)
+        if profile is not None and fw.i_q_setpoint!=fw.pi_iq.setpoint:
+            ramp16=fw.pi_iq.setpoint<<16
         if k%64==0:
             obs.sin_delay,obs.cos_delay = ms.sin_cos_q31((59652323*16*abs(fw.dth))>>32)
         ac,bc = ms.park_q31(*ms.clarke_q31(a,b),obs.sin_delay,obs.cos_delay)
@@ -344,4 +415,4 @@ def run376(free=False, guard=True, bus=36, flux=11.06, inertia=4.8e-5, fw_settin
         ua,ub = ms.inv_park_q31(fw.u_d,fw.u_q,-s,c)
         x,y,z = ms.leg_voltages(prev,bus)
         motor.step((2*x-y-z)/3,(y-z)/math.sqrt(3),ms.TS)
-    return results,(107,6),trip
+    return results,gains,trip
