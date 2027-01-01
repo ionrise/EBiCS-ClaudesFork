@@ -39,7 +39,7 @@ The display HELLO response carries version 1.4. This version extends the 1.3 coa
 
 The desktop app and variant builder use the same target selector in `Inc/lishui_target.h`. Select IONRISE with Hall sensors for the board-specific ADC interrupt, DMA, drive loop and display protocol. Other displays and sensorless builds keep their original code. The controller reports its version in HELLO. The settings layout stays at version 1. The desktop executable requires the matching source tree.
 
-This experimental target is for the tested 38 mA/count board. The 1.2 hardware trace showed an overcurrent 32 PWM cycles after re-engaging a spinning motor. Version 1.3 keeps the controller synchronized with a zero torque request during coast. The bridge can remain energized at zero throttle. If already off, a rolling start is refused and requires release and a stationary rotor. Road use and field weakening have not been validated.
+This experimental target is for the tested 38 mA/count board. The 1.2 hardware trace showed an overcurrent 32 PWM cycles after re-engaging a spinning motor. Version 1.3 keeps the controller synchronized with a zero torque request during coast. The bridge can remain energized at zero throttle. Version 1.9 starts again while the wheel is turning, including backwards, from the live Hall sector. Current and voltage still start at zero. A Hall capture that has not been handled yet delays that start by one control pass. KV measurement still starts from a stopped rotor. Road use and field weakening have not been validated.
 
 ## Setup and diagnostics
 

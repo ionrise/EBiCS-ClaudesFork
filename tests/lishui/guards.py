@@ -64,8 +64,8 @@ int main(void){
  ionc_port_link_lost();ionc_port_control(in);
  assert(ION.stop && !demand(789) && demand(-2)==-2);
  adcData[1]=735;in[ION_TQ_FLAGS]=ION_CF_WALK;ionc_port_control(in);
- assert(ION.stop && !ION.walk);
- in[ION_TQ_FLAGS]=0;in[ION_TQ_ASSIST]=20;ionc_port_control(in);assert(!MS.assist_level);
+ assert(!ION.stop && ION.walk);
+ in[ION_TQ_FLAGS]=0;in[ION_TQ_ASSIST]=20;ionc_port_control(in);assert(MS.assist_level==20);
  in[ION_TQ_ASSIST]=0;ionc_port_control(in);assert(!ION.stop && demand(4)==4);
  for(int n=1;n<=2;n++){
   drive_fault=0;ui8_setup_state=n;timer.BDTR=32768;ionc_port_link_lost();

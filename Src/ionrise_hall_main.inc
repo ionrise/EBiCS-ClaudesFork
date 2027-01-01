@@ -230,7 +230,7 @@ volatile uint8_t ui8_setup_hall_spread = 0;
 // field weakening (runPIcontrol): negative Id setpoint (internal current units, live data), its ramp state,
 // the ramp step per FOC cycle, the voltage the current controllers ask for (before the limit, low pass x16)
 __attribute__((used)) volatile int32_t i32_fw_id = 0;
-// A rejected rolling start must not become a delayed start.
+// Kept so a coasting start can clear the old latch. A moving rotor is started from the live Hall angle.
 static uint8_t restart_blocked;
 #define BENCH_ERPM 30000u
 extern volatile uint16_t ui16_ticks_since_hall;
@@ -1642,10 +1642,14 @@ int main(void)
 				q31_i_q_fil = q31_i_d_fil = 0;
 				ui16_moe_cycles = 0;
 #endif
-				// Bridge already off: never apply a guessed back-EMF vector at speed.
-                // Recheck the capture flag under the same lock as MOE.
-                if (ui16_ticks_since_hall<=1000 || (TIM2->SR & TIM_SR_CC1IF)) {
-                    if (!ui8_KV_detect_flag) restart_blocked=1;
+				// A Hall capture that has not run yet would start from the previous sector.
+                // Retry on the next control pass. Do not latch the throttle off.
+                if (TIM2->SR & TIM_SR_CC1IF) {
+                    __enable_irq();
+                    continue;
+                }
+                // KV measurement still needs a stopped rotor.
+                if (ui8_KV_detect_flag && ui16_ticks_since_hall<=1000) {
                     MS.i_q_setpoint=0;
                     __enable_irq();
                     continue;
@@ -1653,12 +1657,21 @@ int main(void)
                 speed_PLL(0,0,0);
                 PI_iq.integral_part=PI_iq.out=0;
                 MS.u_q=MS.u_d=0;
-                fw_ramp=0; i32_u_demand16=0; hall_overspeed=0;
+                fw_ramp=0; i32_u_demand16=0;
 
 				// Before releasing MOE, seed the rotor from the actual Hall sector.
 				// Never wait inside the start path. One FOC tick is 63.375 us.
-				i8_recent_rotor_direction=i8_direction*i8_reverse_flag*sign(MS.i_q_setpoint);
-				{
+				// A wheel that is already turning, including backwards, keeps the
+				// Hall period and direction. Current and voltage still start at zero.
+				if (ui16_ticks_since_hall<=1000) {
+					ui8_hall_state = GPIOA->IDR & 7;
+					if (!ui8_hall_state || ui8_hall_state == 7) {
+						__enable_irq();
+						continue;
+					}
+				} else {
+					hall_overspeed=0;
+					i8_recent_rotor_direction=i8_direction*i8_reverse_flag*sign(MS.i_q_setpoint);
 					__HAL_TIM_SET_COUNTER(&htim2,0);
 					ui16_timertics=20000;
 					get_standstill_position();
