@@ -129,6 +129,13 @@
 #ifndef FW_VOLTAGE_PCT
 #define FW_VOLTAGE_PCT 90                      // field weakening keeps the voltage use at this % of the maximum
 #endif
+#ifndef RPM_LIMIT
+#ifdef FW_ERPM
+#define RPM_LIMIT FW_ERPM                      // older config.h name for the electrical RPM limit
+#else
+#define RPM_LIMIT 0                            // electrical rpm, 0 = no extra RPM limit
+#endif
+#endif
 #ifndef SPEED_TEMP_ADC
 #define SPEED_TEMP_ADC 6                       // adcData index of the speed/temperature input: 6 = AD1 (PB1), 5 = AD2 (PB0)
 #endif

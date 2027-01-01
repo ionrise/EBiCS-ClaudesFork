@@ -3,7 +3,8 @@
 // Keep the board-specific DMA, ADC ISR and control loop together.
 #if defined(DISPLAY_TYPE_IONRISE) && DISPLAY_TYPE == DISPLAY_TYPE_IONRISE && !defined(SENSORLESS) && !defined(NO_HYBRID)
 #define ION_HALL_BOARD 1
-#define ION_HALL_VERSION 0x0104u
+#define ION_HALL_VERSION 0x0108u
+#define HALL_DPWMMIN 1
 #endif
 
 // Optional diagnostics and the startup melody. IONRISE Hall defaults them off to leave flash

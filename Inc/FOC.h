@@ -19,7 +19,9 @@ void sin_cos_q31(q31_t theta, q31_t *s, q31_t *c);   // like arm_sin_cos_q31, 16
 
 // Maximum Voltage applyed
 
-#ifdef DISABLE_DYNAMIC_ADC
+#ifdef HALL_DPWMMIN
+#define _U_MAX 1928L
+#elif defined(DISABLE_DYNAMIC_ADC)
 #define _U_MAX	2000L  //little lower than period of timer1 for proper phase current reading. Could be improved by dynamic timing of AD-conversion
 #else
 #define _U_MAX	2000L

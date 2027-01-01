@@ -162,11 +162,23 @@ def PI_control(pi, moe=True):
     return asr(pi.out, pi.shift)
 
 
+def hall_dpwm(st):
+    lo, mid, hi = sorted(st)
+    if lo==hi:
+        return st,32768
+    q=min(32768, (T_PWM*95//100<<15)//(hi-lo))
+    if mid>lo:
+        q=min(q, ((2020-250)<<15)//(mid-lo))
+    return [(v-lo)*q>>15 for v in st],q
+
 class Firmware:
     def __init__(self, ph_current_max, battery_current_max_ma=1_000_000, regen_max_ma=0, vbat_raw=1440,
                  sensorless=False, obs=None, fw_current_max=0, fw_battery_ma=0, fw_ramp_ms=500, fw_pct=90):
         self.ph_current_max = ph_current_max
         # field weakening (main.c init)
+        self.hall_board = False
+        self.u_max=U_MAX
+        self.fw_ticks = max(500,fw_ramp_ms or 500)*16
         self.fw_max = fw_current_max
         self.fw_bat = fw_battery_ma
         self.fw_step16 = max(1, ((fw_current_max << 16) // ((fw_ramp_ms or 500) * 16))) if fw_current_max > 0 else 0
@@ -198,6 +210,12 @@ class Firmware:
         self.moe = True
 
     # --- runPIcontrol() of main.c
+    def configure_hall(self,pct=90):
+        self.hall_board=True
+        self.u_max=1928
+        self.fw_u_start=self.u_max*(pct or 90)//100
+        self.pi_iq.lo=self.pi_iq.li=self.pi_id.lo=self.u_max
+
     def runPIcontrol(self):
         """Src/main.c runPIcontrol() after the fix (FIXED_FIRMWARE) or as before (legacy)."""
         if not FIXED_FIRMWARE:
@@ -212,31 +230,65 @@ class Firmware:
         self.uq_fil = w32(self.uq_fil - asr(self.uq_fil, 8) + abs(self.u_q), "u_q filter")
         uq = asr(self.uq_fil, 8)
         self.bc_flag = 0
-        if uq > 20:
+        if self.hall_board:
+            sp = self.hall_weakening(sp, uq)
+        elif uq > 20:
             lim_ma = max(0, min(131000, self.regen_max if self.brake else self.bc_max))
             lim = cdiv(w32(lim_ma * 16384, "battery limit*16384"), 7 * CAL_I * uq)
             if sp > lim:
                 sp, self.bc_flag = lim, 1
             if sp < -lim:
                 sp, self.bc_flag = -lim, 1
-        sp = self.field_weakening(sp)
+        if not self.hall_board:
+            sp = self.field_weakening(sp)
         if getattr(self, "guard", False):
-            r = self.ph_current_max
+            r = min(789,self.ph_current_max) if self.hall_board else self.ph_current_max
             d = max(abs(self.i_d), -self.fw_id)
             limit = r
             if not self.brake:
-                head = 1980 - (self.u_demand16 >> 4)
+                head = self.u_max-20 - (self.u_demand16 >> 4)
                 limit = min(limit, max(0, r*head//100))
-                cap = getattr(self, "fw_erpm", 0)
-                if self.fw_step16 and cap:
+                cap = getattr(self, "fw_erpm", 0) or getattr(self, "rpm_limit", 0)
+                if self.hall_board:
+                    cap = min(cap or 10800,30000)
+                if cap:
                     rate = max(abs(self.dth >> 8),abs(getattr(self,"tracker_rate",0) >> 8))
                     rpm = (rate*60) >> 10
+                    if self.hall_board:
+                        rpm = max(rpm, getattr(self, "hall_rpm", 0))
                     limit = limit*max(0,min(cap,8*(cap-rpm)))//cap
             limit = min(limit, math.isqrt(max(0, r*r-d*d)))
             sp = max(-limit,min(limit,sp))
         self.pi_iq.recent = self.i_q
         self.pi_iq.setpoint = sp
         self._pi_and_limit()
+
+    def hall_weakening(self, sp, uq):
+        # Hall 1.7, normal operation with valid Hall transitions.
+        ceiling = min(315,self.fw_max,self.ph_current_max)
+        bus = min(10000,self.fw_bat or 10000)
+        u = self.u_demand16 >> 4
+        moving = getattr(self, "hall_rpm", 0)>0
+        if not self.hall_angle_detect_flag or self.i_d_setpoint:
+            self.fw_id16 = 0
+        elif not moving or u < self.fw_u_start-20 or (not sp and u<self.fw_u_start):
+            self.fw_id16 -= ceiling
+        elif (u>self.fw_u_start and sp and not self.brake
+              and self.hall_rpm<30000 and self.battery_current<=bus):
+            self.fw_id16 += ceiling
+        self.fw_id16 = max(0,min(self.fw_id16,ceiling*self.fw_ticks))
+        self.fw_id = -(self.fw_id16//self.fw_ticks)
+        if uq<=20 and not self.fw_id:
+            return sp
+        uq=max(uq,20)
+        ma=self.regen_max if self.brake else self.bc_max
+        if not self.brake and (self.fw_id or (ceiling and moving and self.hall_angle_detect_flag and u>self.fw_u_start)):
+            ma=min(ma,bus) - ((abs(self.u_d)*max(abs(self.i_d),-self.fw_id)*266+16383)>>14)
+            ma-=max(0,self.battery_current-bus)
+            uq=max(uq,abs(self.u_q))
+        cap=max(0,min(131000,ma))*16384//(266*uq)
+        self.bc_flag=int(abs(sp)>cap)
+        return max(-cap,min(sp,cap))
 
     def field_weakening(self, sp):
         """Port of the field weakening block in runPIcontrol()."""
@@ -274,16 +326,16 @@ class Firmware:
         s = w32(w32(ud * ud, "u_d^2") + w32(uq * uq, "u_q^2"), "u_d^2+u_q^2")
         self.u_abs = math.isqrt(s & 0xFFFFFFFF) + 1     # isqrt32 in Src/main.c (was arm_sqrt_q31(s << 1) >> 16)
         self.u_demand16 += self.u_abs - (self.u_demand16 >> 4)
-        if self.u_abs > U_MAX:
-            self.u_q = cdiv(w32(uq * U_MAX, "u_q*_U_MAX"), self.u_abs)
-            self.u_d = cdiv(w32(ud * U_MAX, "u_d*_U_MAX"), self.u_abs)
+        if self.u_abs > self.u_max:
+            self.u_q = cdiv(w32(uq * self.u_max, "u_q*_U_MAX"), self.u_abs)
+            self.u_d = cdiv(w32(ud * self.u_max, "u_d*_U_MAX"), self.u_abs)
             if getattr(self,"vector_aw",False):
                 for pi,applied in ((self.pi_iq,self.u_q),(self.pi_id,-self.u_d)):
                     target = applied << pi.shift
                     lim = pi.li << pi.shift
                     pi.integral = max(-lim,min(lim,pi.integral + target - pi.out))
                     pi.out = target
-            self.u_abs = U_MAX
+            self.u_abs = self.u_max
         else:
             self.u_q, self.u_d = uq, ud
 
@@ -360,6 +412,18 @@ class Firmware:
             st[0] = asr(T_PWM + Y - Z, 12) + (T_PWM >> 1); st[1] = st[0] + asr(Z, 11); st[2] = st[0] - asr(Y, 11)
         if (Y < 0 and Z >= 0 and X > 0) or (Y >= 0 and Z < 0 and X <= 0):
             st[0] = asr(T_PWM + Y - X, 12) + (T_PWM >> 1); st[2] = st[0] - asr(Y, 11); st[1] = st[2] + asr(X, 11)
+        if self.hall_board:
+            st,q=hall_dpwm(st)
+            if q<32768:
+                self.u_d=cdiv(self.u_d*q,32768)
+                self.u_q=cdiv(self.u_q*q,32768)
+                self.u_abs=self.u_abs*q>>15
+                if self.hall_angle_detect_flag and getattr(self,"vector_aw",False):
+                    for pi,v in ((self.pi_iq,self.u_q),(self.pi_id,-self.u_d)):
+                        lim=pi.li<<pi.shift
+                        target=v<<pi.shift
+                        pi.integral=max(-lim,min(lim,pi.integral+target-pi.out))
+                        pi.out=target
         self.st_raw = st
         for k in range(3):
             if st[k] < 0 or st[k] > T_PWM:
@@ -368,6 +432,9 @@ class Firmware:
 
     def dyn_adc_state(self):
         s0, s1, s2 = self.switchtime
+        if self.hall_board:
+            self.dyn_state=1 if s2>=max(s0,s1) else 2 if s0>s1 else 3
+            return
         if s2 > s0 and s2 > s1:
             self.dyn_state = 1
         if s0 > s1 and s0 > s2:

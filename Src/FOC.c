@@ -142,6 +142,7 @@ void FOC_calculation(int16_t int16_i_as, int16_t int16_i_bs, q31_t q31_teta, int
 		sensorless_observe(q31_ua, q31_ub, q31_i_alpha, q31_i_beta, int16_i_q_target);
 	}
 #endif
+	svpwm(q31_u_alpha, q31_u_beta);
 #ifdef HYBRID
 	{	//observer alongside the halls (main.c hybrid_angle), same input as in the sensorless build
 		q31_t q31_ua, q31_ub;
@@ -154,7 +155,7 @@ void FOC_calculation(int16_t int16_i_as, int16_t int16_i_bs, q31_t q31_teta, int
 
 
 	//call SVPWM calculation
-	svpwm(q31_u_alpha, q31_u_beta);
+
 	//temp6=__HAL_TIM_GET_COUNTER(&htim1);
 
 }
@@ -193,6 +194,10 @@ q31_t PI_control (PI_control_t* PI_c)
 }
 
 
+#ifdef HALL_DPWMMIN
+#include "hall_dpwm.h"
+void hall_scale_voltage(uint32_t q15);
+#endif
 void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta)	{
 
 //SVPWM according to chapter 4.9 of UM1052
@@ -228,6 +233,12 @@ void svpwm(q31_t q31_u_alpha, q31_t q31_u_beta)	{
 		//temp4=3;
 	}
 
+
+#ifdef HALL_DPWMMIN
+    // Common-mode shift preserves line voltages. Keep zero voltage centred.
+    unsigned scale=hall_dpwm(switchtime);
+    if (scale<32768) hall_scale_voltage(scale);
+#endif
 
 }
 

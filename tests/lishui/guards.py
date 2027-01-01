@@ -71,6 +71,14 @@ int main(void){
   drive_fault=0;ui8_setup_state=n;timer.BDTR=32768;ionc_port_link_lost();
   assert(!timer.BDTR && ui8_setup_state==4 && drive_fault==4);
  }
+ for(int n=0;n<3;n++){
+    drive_fault=0;ui8_setup_state=n;ui8_setup_cmd=!n;timer.BDTR=32768;
+    int ui8_overcurrent=0,action=ION_ACT_MOTOR_STOP;
+    int stop_result;
+""" + cut("if(action==ION_ACT_MOTOR_STOP)", "if(ui8_setup_state==1 || ui8_setup_state==2 || ui8_overcurrent)", display).replace("return ION_OK;", "stop_result=ION_OK;") + """
+    assert(stop_result==0 && !timer.BDTR && ui8_setup_state==4 && drive_fault==5 && ION.stop);
+ }
+ puts("PASS manual STOP separate from link loss, output remains disabled");
  puts("PASS link loss, throttle, assist, walk and learning abort");
  RS.battery_voltage_max=42000;adcData[0]=1435;learn(52,77);
  printf("R52 L77 42V PI %d/%d\\n",PI_iq.gain_p,PI_iq.gain_i);

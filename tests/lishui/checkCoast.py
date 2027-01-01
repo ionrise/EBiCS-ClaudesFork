@@ -4,7 +4,7 @@ import subprocess as sp,struct,zlib
 s=Path('Src/ionrise_hall_main.inc').read_text('latin1')
 def cut(x,y):
  i=s.index(x);return s[i:s.index(y,i)]
-assert 'i32_uq_coast' not in s and 'RS.fw_current_max=0;' in s
+assert 'i32_uq_coast' not in s and 'RS.fw_current_max=315;' in s
 c=r"""
 #include <assert.h>
 #include <stdint.h>
@@ -32,7 +32,7 @@ int q31_i_q_fil,q31_i_d_fil,ui8_KV_detect_flag,ui8_hyb_mode,brake_flag,ui8_hall_
 int i32_fw_id, q31_t_Battery_Current_accumulated, fresh=1,uint16_mapped_throttle,adcData[8],ui16_throttle_offset=735;
 int drive_fault,ui8_overcurrent,ui8_setup_state,i32_iq_ramped16,uint16_half_rotation_counter,uint16_full_rotation_counter;
 int locked,ui16_hyb_w,ui16_hyb_agree,i32_hyb_dth,hyb_rate,hyb_phase,q31_hyb_obs_old,q31_hyb_obs,i32_dtheta,ui16_moe_cycles;
-int i32_fw_id16,i32_u_demand16,ui8_oc_count,i8_recent_rotor_direction,i8_direction=1,i8_reverse_flag=1,ui16_timertics,ui8_hall_state=3;
+int fw_ramp,i32_fw_id16,i32_u_demand16,ui8_oc_count,i8_recent_rotor_direction,i8_direction=1,i8_reverse_flag=1,ui16_timertics,ui8_hall_state=3;
 uint32_t uint32_tics_filtered;
 """.replace('u_q,u_d;', 'u_q,u_d,Battery_Current;')+cut('static uint8_t restart_blocked;', 'static int32_t i32_u_demand16')+"""
 void tick(int target){
@@ -47,7 +47,7 @@ assert(!locked);
 int cap(int rate0){
 int limit=789;
 i32_dtheta=rate0*256;
-"""+cut('// Bench ceiling','\n\t\t\t}\n\t\t\tint32_t room')+"""
+"""+cut('// RPM limit / bench ceiling','\n\t\t\t}\n\t\t\tint32_t room')+"""
 return limit;
 }
 int main(void){
@@ -74,16 +74,16 @@ for(int k=0;k<4;k++){
  int last=789;
  for(int n=0;n<600000;n++){
  int v=cap(n);assert(v<=last && v>=0 && cap(-n)==v);
- if(n>=184320)assert(!v);
+ if(n>=512000)assert(!v);
  last=v;
  }}
-ui16_hyb_w=256;hyb_rate=-184320*256;assert(!cap(0));
-ui16_hyb_w=0;ui16_ticks_since_hall=2;ui8_hall_edges=2;uint32_tics_filtered=460*8;
-assert(!cap(0));uint32_tics_filtered=500*8;assert(cap(0)>0 && cap(0)<789);
+ui16_hyb_w=256;hyb_rate=-512000*256;assert(!cap(0));
+ui16_hyb_w=0;ui16_ticks_since_hall=2;ui8_hall_edges=2;uint32_tics_filtered=166*8;
+assert(!cap(0));uint32_tics_filtered=180*8;assert(cap(0)>0 && cap(0)<789);
 uint32_tics_filtered=8000;
-for(int n=0;n<6;n++)hall_speed_guard(450);
+for(int n=0;n<6;n++)hall_speed_guard(166);
 assert(hall_overspeed && !cap(0));
-for(int n=0;n<6;n++)hall_speed_guard(500);
+for(int n=0;n<6;n++)hall_speed_guard(200);
 assert(!hall_overspeed && cap(0)==789);
 puts("PASS symmetric taper, Hall override, observer override, zero and excessive profile limits");
 }
@@ -137,7 +137,7 @@ int main(){
 Path('coastADC.c').write_text(c)
 sp.run(['zig','cc','-O1','-fsanitize=undefined','coastADC.c','-o','coastADC.exe'],check=True)
 sp.run(['./coastADC.exe'],check=True)
-for p in ['railtest37.py','adtest37.py','ncunit37.py']:
+for p in ['railtest37.py','railmain.py','adtest37.py','ncunit37.py']:
  sp.run([sys.executable,p],check=True)
 from pathlib import Path
 import subprocess as sp

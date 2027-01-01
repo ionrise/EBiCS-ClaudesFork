@@ -22,7 +22,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   bool _check() {
     final p = _s.problems();
-    if (p.isEmpty) return true;
+    if (p.isEmpty) {
+      final warn = _s.phaseTripWarning();
+      if (warn != null) {
+        showDialog<void>(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: const Text('Max phase current (trip)'),
+            content: Text(warn),
+            actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('OK'))],
+          ),
+        );
+      }
+      return true;
+    }
     showDialog<void>(
       context: context,
       builder: (c) => AlertDialog(

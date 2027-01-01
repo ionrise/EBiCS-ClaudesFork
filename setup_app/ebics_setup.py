@@ -690,7 +690,15 @@ class SettingsPage(Page):
             if action == "switch":
                 if target == store.name:
                     return
-                s = store.load(target)
+                try:
+                    s = store.load(target)
+                except ValueError:
+                    if target==store.original:
+                        raise
+                    data=core.json.loads(store.path(target).read_text(encoding="utf-8-sig"))
+                    if not store.compatible_copy(data):
+                        raise
+                    return self.profile_action("import",data,target[:40]+" 1.7")
                 if not self.leave():
                     return
                 store.activate(target)
@@ -703,7 +711,14 @@ class SettingsPage(Page):
                 elif action == "new":
                     s = self.app.core.default_settings()
                 elif action == "import":
-                    s = store.validate(imported)
+                    proposal=store.compatible_copy(imported)
+                    if proposal:
+                        s,changes=proposal
+                        if not messagebox.askokcancel("Create compatible copy",
+                            "The original will stay unchanged.\n\n"+"\n".join(changes),parent=self):
+                            return
+                    else:
+                        s = store.validate(imported)
                 name = simpledialog.askstring("Profile", "Profile name", parent=self,
                             initialvalue=store.name if action == "rename" else initial)
                 if not name or not name.strip():
@@ -734,12 +749,12 @@ class SettingsPage(Page):
                 "Display & sound": "display melody_pct",
                 "Battery": "battery full_voltage_v voltage_min_v voltage_ramp_v",
                 "Wheel & speed": "wheel wheel_mm gear_ratio reverse speed_limit legal_mode",
-                "Drive current": "phase_current_a battery_current_a current_ramp_ms walk_current_a",
+                "Drive current": "phase_current_a battery_current_a abs_current_a current_ramp_ms walk_current_a",
                 "Pedals & throttle": "pas_magnets torque_sensor throttle",
                 "Assist levels": "assist_1_pct assist_2_pct assist_3_pct assist_4_pct assist_5_pct individual_profile",
             },
             "Advanced": {
-                "Field weakening": "fw_current_a fw_erpm fw_battery_a fw_ramp_ms fw_voltage_pct",
+                "Field weakening": "fw_current_a fw_battery_a fw_ramp_ms fw_voltage_pct",
                 "Regeneration": "regen_current_a regen_max_a linear_regen",
                 "Speed sensors": "speed_sensor_external pulses_per_rev speed_temp_input speed_on_wire temp_on_wire speed_temp_threshold",
                 "Temperature": "ntc_pullup_ohm motor_temp_derate motor_temp_max",
@@ -851,18 +866,32 @@ class SettingsPage(Page):
         if "fw_erpm" in keys:
             preview = ttk.Label(frame, style="Muted.TLabel")
             preview.grid(row=row, column=0, columnspan=2, sticky="w", pady=8)
-            def update_limit(*args, label=preview, value=self.vars["fw_erpm"]):
+            details = ttk.Label(frame, wraplength=px(390))
+            details.grid(row=row+1, column=0, columnspan=2, sticky="w")
+            ion = next(d[2] for d in core.DISPLAYS if d[0] == "IONRISE")
+            def update_limit(*args):
+                hall = self.vars["display"].get() == ion
+                ceiling = 30000 if hall else 60000
                 try:
-                    rpm = int(value.get())
-                    if not 0 <= rpm <= 60000:
+                    rpm = int(self.vars["fw_erpm"].get())
+                    if not 0 <= rpm <= ceiling:
                         raise ValueError
-                    msg = f"{rpm / 60:.1f} electrical Hz" if rpm else "Extra speed limit disabled"
+                    if not rpm and hall:
+                        msg = "Default 10,800 eRPM (180 Hz)"
+                    else:
+                        msg = f"{rpm / 60:.1f} electrical Hz" if rpm else "Extra speed limit disabled"
                 except ValueError:
-                    msg = "Enter 0 to 60000 eRPM"
-                label.configure(text=msg)
-            self.vars["fw_erpm"].trace_add("write", update_limit)
+                    msg = f"Enter 0 to {ceiling} eRPM"
+                preview.configure(text=msg)
+                details.configure(text=(
+                    "IONRISE Hall 1.7\nWeakening current 0–12 A (0 turns it off). "
+                    "Battery limit 0–10 A (0 uses the normal limit up to 10 A). "
+                    "Maximum 30,000 eRPM. Minimum ramp 500 ms. "
+                    if hall else "Electrical RPM = rotor RPM × pole pairs. "
+                ) + "The speed limit reduces torque without braking.")
+            for key in ("fw_erpm","display"):
+                self.vars[key].trace_add("write", update_limit)
             update_limit()
-            ttk.Label(frame, wraplength=px(390), text="eRPM = rotor RPM × pole pairs. The limit reduces drive torque. It cannot brake an overspeeding wheel. A current of 0 A keeps field weakening off.").grid(row=row+1, column=0, columnspan=2, sticky="w")
 
         def wheel(event):
             canvas.yview_scroll(-int(event.delta / 120), "units")
@@ -881,6 +910,9 @@ class SettingsPage(Page):
         if err:
             messagebox.showerror("Settings", err)
             return False
+        warn = core.phase_trip_warning(new)
+        if warn:
+            messagebox.showwarning("Max phase current (trip)", warn)
         try:
             self.app.profiles.save(new)
         except (OSError, ValueError) as exc:
@@ -942,6 +974,9 @@ def build_and_flash(app, log, compile_first=True, settings=None):
         for pr in problems:
             log("ERROR: " + pr)
         return False
+    warn = core.phase_trip_warning(settings)
+    if warn:
+        log("WARNING: " + warn)
     if compile_first:
         log("--- building firmware ---")
         if not core.build_firmware(settings, log=log):
@@ -980,8 +1015,14 @@ class FlashPage(Page):
     def on_show(self):
         s = self.app.settings
         disp = next(d[2] for d in core.DISPLAYS if d[0] == s["display"])
+        details=""
+        if core.hall_ion(s):
+            details=(f"\nGear ratio × pole pairs {s['gear_ratio']} / "
+                     f"Current PI {str(s['p_iq'])+'/'+str(s['i_iq']) if core.manual_pi(s) else 'automatic'} / "
+                     f"{s['fw_erpm'] or 10800} eRPM / weakening {s['fw_current_a']} A / "
+                     f"battery during weakening {min(10,s['battery_current_a'],s['fw_battery_a'] or 10)} A")
         self.summary.configure(text=f"Profile {self.app.profiles.name}  /  {'Sensorless' if s['sensorless'] else 'Hall + observer'}\nDisplay: {disp}\nMotor current {s['phase_current_a']} A, battery current "
-                                    f"{s['battery_current_a']} A, speed limit {s['speed_limit']} km/h")
+                                    f"{s['battery_current_a']} A, speed limit {s['speed_limit']} km/h"+details)
 
     def install(self, compile_first=True):
         if not compile_first and not messagebox.askyesno("Install last build",
@@ -1087,6 +1128,8 @@ class LivePage(Page):
             put("watchdog", "WATCHDOG" if snap.get("ui8_watchdog_reset") else "normal")
             trips = snap.get("ui8_oc_trips") or 0
             put("protection", ("OVERCURRENT" if snap.get("ui8_overcurrent") else
+                               "LEARNING CANCELLED" if snap.get("drive_fault")==5 else
+                               "DRIVE INHIBITED" if snap.get("drive_fault") else
                                "STALL LIMIT" if snap.get("ui8_stall_limited") else "ok")
                 + (f"  ({trips} trips)" if trips else ""))
             if snap.get("ui32_setup_magic") != core.SETUP_MAGIC:
@@ -1899,11 +1942,22 @@ class WizardPage(Page):
                 detail.configure(text="The wheel speeds up to full speed. This can take a few minutes. Keep clear of the wheel.")
                 bar["value"] = prog
             elif state == 4:
+                reason=controller_read.learn_reason(snap)
+                if reason:
+                    st.configure(text=reason,foreground=WARN if snap.get("drive_fault")==5 else BAD)
+                    detail.configure(text="Drive remains disabled. Check the cause and restart the controller before retrying.")
+                    self.polling=False
+                    return
                 if controller_read.no_halls(snap):
                     self.polling = False
                     self.sensorless_learning(st,bar,detail,btn)
                     return
                 found = snap.get("ui8_setup_halls_found") or 0
+                if bin(found).count("1")>=6:
+                    st.configure(text="Calibration failed after the Hall scan.",foreground=BAD)
+                    detail.configure(text="Check wheel movement, communication and motor protection before restarting.")
+                    self.polling=False
+                    return
                 st.configure(text="✖  Calibration failed: not all hall sensor positions were found.", foreground=BAD)
                 detail.configure(text=f"Found {bin(found).count('1')} of 6. Check the hall sensor plug (5 thin wires) "
                                       "and that the wheel can turn freely, then switch the controller off and on and try again.")

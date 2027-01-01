@@ -274,12 +274,12 @@ class SimPage(Base):
             self.buttons.append(b)
         cases = ttk.Frame(self)
         cases.pack(fill="x",pady=(0,4))
-        ttk.Label(cases,text="36 V / 107/6 / 28 A / 18 A / FW off",foreground=MUTED).pack(side="left")
-        for label,mode in [("Free wheel","free"),("Forced 376 Hz","forced")]:
+        ttk.Label(cases,text="Profile",foreground=MUTED).pack(side="left")
+        for label,mode in [("Free wheel","free"),("Reapply","reapply"),("Forced 376 Hz","forced"),("Original 36 V","history")]:
             button = ttk.Button(cases,text=label,command=lambda m=mode:self.trip376(m))
             button.pack(side="left",padx=5)
             self.buttons.append(button)
-        self.view = ttk.Combobox(bar,state="readonly",values=["Phase peaks","Iq / Id","Battery","Duty %"],width=14)
+        self.view = ttk.Combobox(bar,state="readonly",values=["Phase peaks","ADC peaks","Iq / Id","Battery","Duty %","Weakening"],width=14)
         self.view.pack(side="right")
         self.view.current(0)
         self.view.bind("<<ComboboxSelected>>",lambda e:self.display())
@@ -288,13 +288,16 @@ class SimPage(Base):
         self.plot = Plot(self)
         self.plot.pack(fill="both",expand=True)
         ttk.Label(self,style="Muted.TLabel",wraplength=725,
-          text="Compare PI uses ideal angle. Trip 107/6 replays estimated ripple. The two 36 V presets use observer feedback with estimated inertia or a speed ramp fitted to scope data.").pack(anchor="w",pady=(5,0))
+          text="Compare PI uses ideal angle. Trip 107/6 replays estimated ripple. Free wheel and Reapply start at 80 Hz with estimated inertia. Forced speed uses an external ramp. Original 36 V uses the historical 28/18 A setup.").pack(anchor="w",pady=(5,0))
 
     def on_show(self):
         s = self.app.settings
-        key = self.app.profiles.name,s['phase_current_a'],s['battery_current_a'],s['current_ramp_ms'],s['cal_i'],lab.core.battery_mv(s)[1]/1000
+        key = self.app.profiles.name,s['phase_current_a'],s['battery_current_a'],s['current_ramp_ms'],s['cal_i'],lab.core.battery_mv(s)[1]/1000,tuple(sorted((lab.board_options(s) or {}).items())),s.get('manual_current_pi'),s.get('p_iq'),s.get('i_iq'),s.get('gear_ratio')
         if self.profile != key:
             self.profile = key
+            if lab.core.manual_pi(s):
+                self.vars["Kp"].set(str(s["p_iq"]))
+                self.vars["Ki"].set(str(s["i_iq"]))
             self.vars['Ramp'].set(str(key[3]))
             self.vars['A'].set(str(min(10,float(key[1]))))
             self.rows = []
@@ -326,13 +329,16 @@ class SimPage(Base):
         self.run(replay=True)
 
     def trip376(self,mode):
-        for k,val in lab.TRIP376.items():
-            self.vars[k].set(str(val))
         self.run(scenario=mode)
 
     def run(self,use_margin=False,replay=False,scenario=None):
         profile = self.profile
+        settings = self.app.settings.copy()
+        options=lab.board_options(settings)
+        dynamic=scenario and scenario!="history"
         try:
+            if dynamic and options is None:
+                raise ValueError("Select an IONRISE Hall profile for this scenario.")
             if lab.core.cal_i_ma(profile[4]) != lab.ms.CAL_I:
                 raise ValueError("This PI model requires the 38 mA/count calibration.")
             v = {}
@@ -341,6 +347,8 @@ class SimPage(Base):
                 if not lo<=val<=hi or (k in ("Kp","Ki","Ramp") and not val.is_integer()):
                     raise ValueError(f"{label} must be {lo} to {hi}. Use integers for PI and ramp.")
                 v[k]=val
+            if scenario=="history":
+                v=dict(lab.TRIP376)
             needed,available,maxhz = lab.operating_point(v)
             if use_margin:
                 if maxhz <= 0:
@@ -353,29 +361,37 @@ class SimPage(Base):
             return
         names = ["Before","After"] if replay or scenario else ["Manual","Auto"]
         def job():
+            if dynamic:
+                return [lab.run376(free=scenario!="forced",profile=settings,inputs=v,
+                        reapply=scenario=="reapply",fw_settings=opts)
+                        for opts in (dict(options,fw_current_max=0),options)]
             if scenario:
-                return [lab.run376(free=scenario=="free",guard=g) for g in (False,True)]
+                return [lab.run376(free=False,guard=g) for g in (False,True)]
             if replay:
                 return [lab.simulate(v,float(profile[1]),float(profile[2]),replay=True,legacy=old)
                         for old in (True,False)]
-            return [lab.simulate(v,float(profile[1]),float(profile[2]),auto,profile[5]) for auto in (False,True)]
+            return [lab.simulate(v,float(profile[1]),float(profile[2]),auto,profile[5],options=options) for auto in (False,True)]
         def done(pair):
             if profile != self.profile:
                 self.run()
                 return
             desc = []
+            vector_limit=min(789*.038,float(profile[1])) if dynamic else 28
             for name,(rows,gains,trip) in zip(names,pair):
+                if dynamic:
+                    name="FW off" if name=="Before" else "Profile"
+                cause=rows[-1].get("cause","")
                 peak = max(x["phase"] for x in rows)
                 if scenario:
                     vector = max(x["vector"] for x in rows)
                     hz = rows[-1]["Hz"]
-                    status = "TRIP" if trip is not None else ("OVER 28 A" if vector>28.01 else "within limit")
+                    status = f"TRIP {cause}" if trip is not None else ("over vector target" if vector>vector_limit+.01 else "no trip")
                     desc.append(f"{name}   {hz:.1f} Hz end   /   {peak:.2f} A phase peak   /   {vector:.2f} A vector   /   {status}")
                     continue
                 if trip is not None and trip<0:
                     status = "TRIP before replay" if replay else f"TRIP before step ({trip+35:.3f} ms after start)"
                 elif trip is not None:
-                    status = f"TRIP {trip:.3f} ms"
+                    status = f"TRIP {cause} {trip:.3f} ms"
                 else:
                     status = "voltage limited" if needed>available else "no trip"
                 desc.append(f"{name}   {gains[0]}/{gains[1]}    {peak:.2f} A peak    {status}")
@@ -388,19 +404,31 @@ class SimPage(Base):
                      + ("PI cannot supply the missing voltage. Try 95% Hz." if excess else f"{profile[0]}   /   {v['Angle']:g}° error"))
             if scenario:
                 line = ("Free wheel, estimated inertia" if scenario=="free" else "Forced speed, external drive to 376 Hz")
-                line += "   /   Fixed test settings, independent of profile. CSV includes speed and Iq command."
-                excess = pair[1][2] is not None or any(x["vector"]>28.01 for x in pair[1][0])
+                if dynamic:
+                    mode={"free":"Free wheel","reapply":"120 ms release, 1 A equivalent drag","forced":"External ramp to 376 Hz"}[scenario]
+                    line=f"{mode} / {v['V']:g} V / {profile[0]} / {options['fw_erpm']} eRPM / {settings['fw_current_a']} A Id / battery ≤ {min(10,float(profile[2]),settings['fw_battery_a'] or 10):g} A during weakening"
+                else:
+                    line += " / Historical 36 V, 107/6, 28/18 A, weakening off."
+                excess = pair[1][2] is not None or any(x["vector"]>vector_limit+.01 for x in pair[1][0])
                 self.stats.configure(foreground=RED if excess else MUTED)
+            if not scenario and not replay and options:
+                line += f" / {options['fw_erpm']} eRPM / {settings['fw_current_a']} A Id"
             self.note.configure(text=line,foreground=RED if excess else MUTED)
             by_time = {}
             for name,(rows,_,_) in zip(names,pair):
                 for r in rows:
                     x = by_time.setdefault(r["ms"],dict(ms=r["ms"],request=r["request"],limit=r["limit"]))
-                    for k in ("phase","ADC","Iq","Id","battery","duty","Hz","vector","command"):
+                    for k in ("phase","ADC","Iq","Id","battery","duty","Hz","vector","command","weakening","pair","cause"):
                         if k not in r:
                             continue
                         x[name+" "+k] = r[k]
             keys = list(dict.fromkeys(k for row in by_time.values() for k in row))
+            if dynamic:
+                for row in by_time.values():
+                    for key in list(row):
+                        if key.startswith(("Before ","After ")):
+                            row[key.replace("Before ","Off ").replace("After ","Profile ")]=row.pop(key)
+                keys=list(dict.fromkeys(k for row in by_time.values() for k in row))
             self.rows = [{k:by_time[t].get(k) for k in keys} for t in sorted(by_time)]
             self.export.state(["!disabled"])
             self.display()
@@ -410,9 +438,12 @@ class SimPage(Base):
         if not self.rows:
             return
         view = self.view.get()
-        keys = {"Phase peaks":["Manual phase","Auto phase","limit"],"Iq / Id":["Manual Id","Auto Id"],
+        keys = {"Phase peaks":["Manual phase","Auto phase","limit"],"ADC peaks":["Manual ADC","Auto ADC","limit"],"Weakening":["Manual weakening","Auto weakening"],"Iq / Id":["Manual Id","Auto Id"],
                 "Battery":["Manual battery","Auto battery"],"Duty %":["Manual duty","Auto duty"]}[view]
         iq = ["Manual Iq","Auto Iq","request"]
+        if "Off Iq" in self.rows[0]:
+            iq,keys = ([k.replace("Manual ","Off ").replace("Auto ","Profile ") for k in group]
+                       for group in (iq,keys))
         if "Before Iq" in self.rows[0]:
             iq,keys = ([k.replace("Manual ","Before ").replace("Auto ","After ") for k in group]
                        for group in (iq,keys))

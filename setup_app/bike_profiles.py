@@ -57,6 +57,22 @@ class Profiles:
             raise ValueError("\n".join(errors))
         return s
 
+    def compatible_copy(self, data):
+        """Return a validated migration proposal without changing a file or selection."""
+        if self.kind != "lishui" or not isinstance(data,dict) or not self.backend.hall_ion(data):
+            return None
+        candidate=dict(data)
+        changes=[]
+        for key,label,top in (("fw_erpm","Electrical RPM",30000),("fw_current_a","Weakening A",12),
+                              ("fw_battery_a","Battery A during weakening",10)):
+            if float(candidate.get(key,0))>top:
+                changes.append(f"{label}  {candidate[key]} → {top}")
+                candidate[key]=top
+        if int(candidate.get("fw_ramp_ms",500))<500:
+            changes.append(f"Ramp (ms)  {candidate['fw_ramp_ms']} → 500")
+            candidate["fw_ramp_ms"]=500
+        return (self.validate(candidate),changes) if changes else None
+
     def load(self, name):
         if name == self.original:
             return self.backend.load_settings()

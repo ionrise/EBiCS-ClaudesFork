@@ -34,6 +34,7 @@ def unpack(block, base, cal, sensorless):
              wheel_mm=v["wheel_circumference"], pas_magnets=v["pas_imp_per_turn"],
              pulses_per_rev=v["pulses_per_revolution"], motor_temp_derate=v["motor_temp_threshold"],
              fw_erpm=struct.unpack_from("<I",block,196)[0],
+             abs_current_a=((struct.unpack_from("<i",block,200)[0] or int(round(core.phase_trip_default_a(dict(base, sensorless=sensorless))*1000)))/1000),
              fw_ramp_ms=v["fw_ramp_ms"] or 500,fw_voltage_pct=v["fw_voltage_pct"] or 90,
              obs_angle_deg=v["obs_angle_offset"]*180/2**31)
     s["wheel"] = next((name for name,mm in core.WHEELS if mm==s["wheel_mm"]), "custom")
@@ -96,8 +97,21 @@ def read(st, base):
     return s,desc
 
 
+def learn_reason(s):
+    if s.get("ui8_overcurrent"):
+        return "Overcurrent during calibration"
+    if s.get("drive_fault")==5:
+        return "Calibration cancelled by STOP"
+    if s.get("ui8_phase_fault"):
+        return "Motor phase fault"
+    if s.get("brake_flag"):
+        return "Calibration interrupted by brake"
+    if s.get("ui8_stall_limited"):
+        return "Motor stall detected"
+    return ""
+
 def no_halls(s):
-    return (s.get("ui8_setup_state")==4 and s.get("ui8_setup_progress")==99
+    return (not learn_reason(s) and s.get("ui8_setup_state")==4 and s.get("ui8_setup_progress")==99
             and s.get("ui8_setup_no_halls")==1 and all(s.get(k)==0 for k in (
                 "ui8_setup_halls_found","ui8_setup_halls_found_bwd","ui8_overcurrent",
                 "ui8_phase_fault","ui8_throttle_fault","ui8_oc_trips","ui8_pid_state",
