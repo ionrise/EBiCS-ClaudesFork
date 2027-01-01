@@ -1,11 +1,8 @@
 # EBiCS-ClaudesFork
 
-> **IONRISE Hall 1.8 experimental** · [Build and test notes](LISHUI.md) · [Firmware, profile and bench results](firmware/lishui-1.8) · [LCD8H 1.6](https://github.com/ionrise/iondisp-LCD8H/tree/bench/lcd8h-1.6)
+> **IONRISE Hall 1.9** · [Build and test notes](LISHUI.md) · [Firmware and profile](firmware/lishui-1.9) · [LCD8H](https://github.com/ionrise/iondisp-LCD8H)
 >
-> The test image has a 29.982 A drive vector cap and immediate protection above 989 ADC counts. Field weakening and regeneration are off in the supplied profile. No on-road validation.
-
-
-> **IONRISE Hall 1.4 is a bench build.** See the [target notes](LISHUI.md) before installation. Field weakening is disabled on this board. Older descriptions of coasting and speed limits below apply to other builds.
+> Phase current can be set up to 50.0 A and the phase trip up to 75.0 A. Full phase current is available while every phase can be sampled. At high duty the vector cap fades to 30.0 A. The supplied profile keeps field weakening and regeneration off. On the bike, 40 A held and 50 A still tripped. The motor starts while the wheel is rolling, including backwards. LCD8H 1.7 unlocks the 50 A and 75 A settings when the controller reports 1.9.
 
 **Open source firmware and easy setup tools for Lishui and Kunteng e-bike controllers.**
 
@@ -127,7 +124,7 @@ the raw ADC value and the motor temperature for tuning.
   mode: PAS, throttle, walk assist, display and VESC commands.
 - Both ramps use the same width, *Soft voltage ramp width* (default 1.0 V). Battery bars follow the two voltages.
 
-**RPM limit** (basic settings *Wheel & speed*, electrical RPM, 0 selects 10800 on Hall 1.8): drive torque tapers to zero at this electrical speed with field weakening on or off. Electrical RPM = motor RPM × pole pairs. It cannot brake an overspeeding wheel.
+**RPM limit** (basic settings *Wheel & speed*, electrical RPM, 0 selects 10800 on Hall 1.9): drive torque tapers to zero at this electrical speed with field weakening on or off. Electrical RPM = motor RPM × pole pairs. It cannot brake an overspeeding wheel.
 
 **Field weakening** (advanced settings *Field weakening: ...*, off by default): more top speed once the battery
 voltage is used up. Like VESC it adds a negative d current, but closed loop: the firmware keeps the voltage the
