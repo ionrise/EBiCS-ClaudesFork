@@ -752,11 +752,17 @@ def build_firmware(settings, log=print, root=None):
     env["PATH"] = os.pathsep.join([gcc, str(Path(make).parent), env.get("PATH", "")])
     debug_dir.mkdir(exist_ok=True)
     run([make, "-f", "../make/makefile", "clean"], cwd=debug_dir, env=env, timeout=60)
+    # GCC 7 on CI rejects -Oz. Newer compilers use it so the Hall image still fits.
+    oz = False
+    if hall_ion(settings) and number >= 0x0106:
+        probe = subprocess.run([str(Path(gcc)/"arm-none-eabi-gcc"), "-Oz", "-x", "c", "-c", "-", "-o", os.devnull],
+                               input=b"", capture_output=True)
+        oz = probe.returncode == 0
     for f in make_dir.iterdir():
         if f.is_file():
             dest = debug_dir / f.name
             shutil.copy2(f, dest)
-            if hall_ion(settings) and number >= 0x0106 and f.name in ("makefile","subdir_src.mk","subdir_drivers.mk"):
+            if oz and f.name in ("makefile","subdir_src.mk","subdir_drivers.mk"):
                 dest.write_bytes(dest.read_bytes().replace(b" -Os ", b" -Oz "))
     for sub in ("Drivers/STM32F1xx_HAL_Driver/Src", "Startup", "Src"):  # case matters on Linux (CI)
         (debug_dir / sub).mkdir(parents=True, exist_ok=True)

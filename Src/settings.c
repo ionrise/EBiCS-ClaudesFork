@@ -217,26 +217,31 @@ uint8_t assist_from_level(uint8_t ui8_level)
 	return (uint8_t) ((p * 255U) / 100U);
 }
 
-extern int16_t i16_oc_limit;
 int32_t i32_owner_abs_ma = 48000;
 uint8_t abs_current_display_ok(int32_t stored_ma, int32_t phase_limit_units) {
 	int32_t cal = (int32_t)(CAL_I >> 8);
 	if (!stored_ma) return 1;
 	return ((uint32_t)stored_ma - 5000u) <= 105000u && stored_ma <= i32_owner_abs_ma && stored_ma >= phase_limit_units * cal;
 }
-void current_limits_apply(void) {
+// Trip in ADC counts. A missing or limited trip is replaced in the block, so a display shows the one in use.
+int16_t current_trip(ebics_settings_t *s) {
 	int32_t cal = (int32_t)(CAL_I >> 8);
-	int32_t ma = RS.abs_current_max_ma ? RS.abs_current_max_ma : i32_owner_abs_ma;
-	int32_t counts;
+	int32_t ma = s->abs_current_max_ma ? s->abs_current_max_ma : i32_owner_abs_ma;
+	int32_t counts, asked;
 	if (((uint32_t)ma - 5000u) > 105000u) ma = 48000;
-	counts = ma / cal;
+	asked = counts = ma / cal;
 #ifndef ION_HALL_BOARD
 	if (counts > 32767) counts = 32767; /* CAL_I can change; Hall is locked at 38 mA/count */
 #endif
-	if (counts < RS.ph_current_max) counts = RS.ph_current_max;
+	if (counts < s->ph_current_max) counts = s->ph_current_max;
 #ifdef ION_HALL_BOARD
-    // Keep 1.7 absolute ceiling independent of the requested owner limit.
-    if (counts>989) counts=989;
+    // The board ceiling is independent of the requested owner limit.
+    if (counts>ION_TRIP_MAX) counts=ION_TRIP_MAX;
+	// Keep the exact value while it is in use, a display compares it with what it sent.
+	if (counts != asked || ma != s->abs_current_max_ma) s->abs_current_max_ma = counts * cal;
 #endif
-	i16_oc_limit = (int16_t)counts;
+	return (int16_t)counts;
+}
+void current_limits_apply(void) {
+	i16_oc_limit = current_trip(&RS);
 }

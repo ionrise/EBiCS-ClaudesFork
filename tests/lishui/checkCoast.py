@@ -25,6 +25,8 @@ c=r"""
 #define get_standstill_position() ((void)0)
 typedef int32_t q31_t;
 struct {int BDTR,SR,CCR1,CCR2,CCR3;} t;
+struct {int IDR;} gpioa;
+#define GPIOA (&gpioa)
 struct {int i_q_setpoint,hall_angle_detect_flag,u_q,u_d;} MS;
 struct {int integral_part,out;} PI_id,PI_iq;
 struct {uint32_t fw_erpm;} RS;
@@ -51,24 +53,24 @@ i32_dtheta=rate0*256;
 return limit;
 }
 int main(void){
-MS.hall_angle_detect_flag=1;t.BDTR=32768;
+MS.hall_angle_detect_flag=1;t.BDTR=32768;gpioa.IDR=3;
 PI_iq.integral_part=1814*1024;ui8_hyb_mode=1;ui16_hyb_w=256;
 for(int n=0;n<8000;n++){ui16_ticks_since_hall=n%6;tick(0);assert(t.BDTR);}
 adcData[1]=773;uint16_mapped_throttle=4;tick(4);
 assert(t.BDTR && ui8_hyb_mode==1 && ui16_hyb_w==256 && PI_iq.integral_part==1814*1024);
-t.BDTR=0;tick(4);assert(!t.BDTR && restart_blocked);
-ui16_ticks_since_hall=5000;tick(4);assert(!t.BDTR);
-tick(0);assert(restart_blocked);
-adcData[1]=735;uint16_mapped_throttle=0;fresh=0;tick(0);assert(restart_blocked);
-fresh=1;tick(0);assert(!restart_blocked);
-t.SR=2;tick(4);assert(!t.BDTR && restart_blocked);
-t.SR=0;tick(0);ui8_overcurrent=1;tick(4);assert(!t.BDTR);ui8_overcurrent=0;
+t.BDTR=0;i8_recent_rotor_direction=-1;ui8_hall_edges=3;tick(4);
+assert(t.BDTR && !restart_blocked && i8_recent_rotor_direction==-1 && ui8_hall_edges==3);
+ui16_ticks_since_hall=5000;tick(0);assert(!t.BDTR);
+t.SR=2;ui16_ticks_since_hall=4;tick(4);assert(!t.BDTR && !restart_blocked);
+t.SR=0;tick(4);assert(t.BDTR && !restart_blocked);
+tick(0);ui16_ticks_since_hall=5000;tick(0);assert(!t.BDTR);
+ui8_overcurrent=1;tick(4);assert(!t.BDTR);ui8_overcurrent=0;
 drive_fault=1;tick(4);assert(!t.BDTR);drive_fault=0;
-tick(4);assert(t.BDTR && !PI_iq.integral_part && !ui8_hyb_mode);
-tick(0);assert(!t.BDTR);
+ui16_ticks_since_hall=5000;tick(4);assert(t.BDTR && !PI_iq.integral_part && !ui8_hyb_mode);
+tick(0);ui16_ticks_since_hall=5000;tick(0);assert(!t.BDTR);
 ui8_KV_detect_flag=30;ui16_ticks_since_hall=1;tick(30);assert(!t.BDTR && !restart_blocked);
 ui16_ticks_since_hall=1001;tick(30);assert(t.BDTR);ui8_KV_detect_flag=0;
-puts("PASS zero command, tiny reapply, refused rolling start, pending IRQ, fresh release, faults and KV start gate");
+puts("PASS zero command, tiny reapply, backwards rolling start, pending IRQ, faults and KV start gate");
 for(int k=0;k<4;k++){
  RS.fw_erpm=(uint32_t[]){0,9000,10800,60000}[k];
  int last=789;
@@ -104,7 +106,9 @@ c="""
 #include <stdio.h>
 #define TRIGGER_DEFAULT 2020
 #define TIM_SR_CC1IF 2
+#define ION_THREE_DUTY 1700
 struct {int char_dyn_adc_state;} MS;
+int adc_three, i16_ph1_current, i16_ph2_current;
 struct timer{int CCR4,SR;} t;
 #define TIM1 (&t)
 #define TIM2 (&t)

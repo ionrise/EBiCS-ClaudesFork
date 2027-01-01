@@ -104,6 +104,8 @@ uint8_t assist_from_level(uint8_t ui8_level);     // display level 1..5 -> 0..25
 #define PHASE_TRIP_MOSFET_MA    110000
 extern int32_t i32_owner_abs_ma;                  // setup-app trip, mA
 uint8_t abs_current_display_ok(int32_t stored_ma, int32_t phase_limit_units);
+int16_t current_trip(ebics_settings_t *s);        // trip in counts, stores the effective trip in the block
+extern int16_t i16_oc_limit;
 void current_limits_apply(void);                  // set i16_oc_limit from the trip setting
 
 #define RS_FLAG(f) ((RS.flags & (f)) != 0)

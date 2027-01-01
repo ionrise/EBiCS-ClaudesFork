@@ -129,6 +129,9 @@
 #ifndef FW_VOLTAGE_PCT
 #define FW_VOLTAGE_PCT 90                      // field weakening keeps the voltage use at this % of the maximum
 #endif
+#ifndef FW_ERPM
+#define FW_ERPM 0                              // electrical rpm where field weakening starts, 0 = off
+#endif
 #ifndef RPM_LIMIT
 #ifdef FW_ERPM
 #define RPM_LIMIT FW_ERPM                      // older config.h name for the electrical RPM limit

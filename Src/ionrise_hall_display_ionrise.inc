@@ -99,8 +99,10 @@ void ionc_port_control(const uint8_t *req)
 	uint16_t limit = ion_get16(req + ION_TQ_SPEED_LIMIT);
 	extern volatile uint16_t adcData[9];
     extern uint16_t ui16_throttle_offset;
-    if (!req[ION_TQ_ASSIST] && !(req[ION_TQ_FLAGS]&ION_CF_WALK) &&
-        !uint16_mapped_throttle && adcData[1]<=ui16_throttle_offset+20) ION.stop=0;
+    /* A settings save stops telemetry for more than 500 ms, so the link timeout sets ION.stop.
+     * The display keeps sending the selected assist level. Waiting for assist 0 left the motor off.
+     * Resume only with the throttle released. */
+    if (!uint16_mapped_throttle && adcData[1]<=ui16_throttle_offset+20) ION.stop=0;
 	MS.assist_level = ION.stop ? 0 : req[ION_TQ_ASSIST];       // 0..255, same path as KM5S
 	ION.walk = !ION.stop && (req[ION_TQ_FLAGS] & ION_CF_WALK) ? 1 : 0;
 	ui8_Push_Assist_flag = ION.walk;
@@ -222,18 +224,19 @@ uint8_t ionc_port_apply(uint8_t mode)
 	// Display may lower the absolute max current, or leave it unset (0). It may not raise it.
 	if (!abs_current_display_ok(((const ebics_settings_t *) staging)->abs_current_max_ma,
 			((const ebics_settings_t *) staging)->ph_current_max)) return ION_E_RANGE;
-	// 37 A board ceiling, including display profiles and RAM handoff.
+	// Board ceilings, including display profiles and RAM handoff.
     ebics_settings_t *test = (ebics_settings_t *) staging;
-    if (test->ph_current_max > 973) test->ph_current_max=973;
+    if (test->ph_current_max > ION_PHASE_MAX) test->ph_current_max=ION_PHASE_MAX;
     if(test->fw_current_max>315) test->fw_current_max=315;
     if(test->fw_battery_current_max>10000) test->fw_battery_current_max=10000;
     if(!test->fw_erpm) test->fw_erpm=10800;
     if(test->fw_erpm>30000) test->fw_erpm=30000;
+    int16_t trip = current_trip(test);
     test->crc = settings_crc32(staging, EBICS_SETTINGS_SIZE - 4);
     if (mode & ION_APPLY_LIVE) {
 		__disable_irq();
 		memcpy(&RS, staging, EBICS_SETTINGS_SIZE);
-		current_limits_apply();
+		i16_oc_limit = trip;
 		ui8_settings_source = 3;
 		__enable_irq();
 	}
