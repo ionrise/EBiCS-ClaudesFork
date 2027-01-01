@@ -242,7 +242,7 @@ class Firmware:
         if not self.hall_board:
             sp = self.field_weakening(sp)
         if getattr(self, "guard", False):
-            r = min(789,self.ph_current_max) if self.hall_board else self.ph_current_max
+            r = min(getattr(self,"bench_vector_cap",789),self.ph_current_max) if self.hall_board else self.ph_current_max
             d = max(abs(self.i_d), -self.fw_id)
             limit = r
             if not self.brake:

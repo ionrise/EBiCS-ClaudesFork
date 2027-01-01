@@ -2,6 +2,8 @@
 
 ## 1.8 experimental DPWMMIN
 
+[Traction simulations and handoff](CURSOR_HANDOFF.md)
+
 This branch integrates the controller changes from PRs 2, 3 and 4 with the local 1.7 Hall controls. The 30 KiB [test image](firmware/lishui-1.8/Lishui-1.8-DPWMMIN.bin) includes a 256-byte profile at offset 30464. It targets the STM32F103C6 Hall board with the measured ADC offsets. Back up the controller and check board compatibility before programming. Keep the matching repository with IonRiseSetApp.exe. Import the [profile](firmware/lishui-1.8/profile.json) in setup. Build with Arm GNU 14.2. The display can supply a different active profile at boot.
 
 The 0.95 duty ceiling is reduced when needed to preserve 250 timer ticks of sampling clearance on the two measured legs. The voltage scale feeds the PI and observer. Normal drive uses a 789-count vector cap. The profile ceiling is 973 counts. The trip field at byte 200 can lower protection thresholds. The Hall build caps the effective threshold at 989 counts (37.582 A at 38 mA/count), independent of the stored value. A saturated physical channel still disables PWM immediately. Only the regular channel B calibration uses a three-sample median and trimmed startup average.
