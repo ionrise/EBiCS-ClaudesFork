@@ -20,6 +20,10 @@ uint8_t ui8_battery_soc = 12;
 uint8_t ui16_error;
 static uint8_t ui8_rx_buffer[13];
 uint8_t ui8_rx_initial_buffer[13];
+// Circular RX: this LCD5 sends the 13-byte frame and then one extra 0x14.
+// A 13-byte DMA window loses the frame start before the UART idle check.
+#define KT_RX_BUFF 32
+static uint8_t ui8_rx_ring[KT_RX_BUFF];
 uint8_t ui8_rx_buffer_counter = 0;
 uint8_t ui8_byte_received;
 uint8_t ui8_moving_indication = 0;
@@ -37,7 +41,7 @@ void kunteng_init()
 {
     ui8_gear_ratio = RS.gear_ratio;
 
-    if (HAL_UART_Receive_DMA(&huart1, (uint8_t *)ui8_rx_buffer, 13) != HAL_OK)
+    if (HAL_UART_Receive_DMA(&huart1, ui8_rx_ring, KT_RX_BUFF) != HAL_OK)
      {
  	   Error_Handler();
      }
@@ -169,22 +173,63 @@ if (!HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)) { ui8_moving_indication |= (1
  //
 
  // see if we have a received package to be processed
+static uint8_t kt_crc(void)
+{
+	uint8_t crc = 0;
+	for (ui8_j = 0; ui8_j <= 12; ui8_j++)
+	{
+		if (ui8_j == 5) continue; // don't xor B5
+		crc ^= ui8_rx_buffer[ui8_j];
+	}
+	return crc;
+}
+
+static uint8_t kt_frame_ok(void)
+{
+	uint8_t crc;
+	// 0x32/0x37 are the usual LCD3/LCD5 markers. This LCD5 ends the frame with 0x14 0x0E.
+	if (ui8_rx_buffer[12] != 0x0E) return 0;
+	if (ui8_rx_buffer[11] != 0x32 && ui8_rx_buffer[11] != 0x37 && ui8_rx_buffer[11] != 0x14) return 0;
+	crc = kt_crc();
+	if ((crc ^ 10) == ui8_rx_buffer[5]) return 1; // some LCD5
+	if ((crc ^ 2) == ui8_rx_buffer[5]) return 1;  // LCD5
+	if ((crc ^ ui8_last_XOR) == ui8_rx_buffer[5]) return 1;
+	for (ui8_j = 0; ui8_j <= 50; ui8_j++)
+	{
+		if ((crc ^ ui8_j) == ui8_rx_buffer[5]) ui8_last_XOR = ui8_j;
+	}
+	return 0;
+}
+
+static uint8_t kt_take_frame(void)
+{
+	uint8_t head = (uint8_t)(KT_RX_BUFF - DMA1_Channel5->CNDTR) & (KT_RX_BUFF - 1);
+	uint8_t back;
+	// Newest 13 bytes, or the 13 bytes before one trailing byte.
+	for (back = 0; back <= 1; back++)
+	{
+		uint8_t end = (uint8_t)(head - back) & (KT_RX_BUFF - 1);
+		uint8_t i;
+		for (i = 0; i < 13; i++)
+			ui8_rx_buffer[i] = ui8_rx_ring[(uint8_t)(end - 13 + i) & (KT_RX_BUFF - 1)];
+		if (kt_frame_ok()) return 1;
+	}
+	return 0;
+}
+
 void check_message(MotorState_t* MS_D, MotorParams_t* MP_D)
  {
   //printf("Byte recieved \r\n");
   // validation of the package data
-   ui8_crc = 0;
+   if (!kt_take_frame()) return;
 
-   for (ui8_j = 0; ui8_j <= 12; ui8_j++)
-   {
-     if (ui8_j == 5) continue; // don't xor B5 (B7 in our case)
-     ui8_crc ^= ui8_rx_buffer[ui8_j];
-   }
+   ui8_crc = kt_crc();
 
    // check if end of message is OK
-   if((ui8_rx_buffer[11]==0x32||ui8_rx_buffer[11]==0x37) && ui8_rx_buffer[12]==0x0E ){
+   if((ui8_rx_buffer[11]==0x32||ui8_rx_buffer[11]==0x37||ui8_rx_buffer[11]==0x14) && ui8_rx_buffer[12]==0x0E ){
 	   // check if CRC is ok
    if (((ui8_crc ^ 10) == ui8_rx_buffer [5]) 	|| // some versions of CRC LCD5 (??)
+	((ui8_crc ^ 2) == ui8_rx_buffer [5]) 	|| // LCD5
 	((ui8_crc ^ ui8_last_XOR) == ui8_rx_buffer [5])
 	)
    { //printf("message valid \r\n");
@@ -227,34 +272,7 @@ void check_message(MotorState_t* MS_D, MotorParams_t* MP_D)
      display_update(MS_D);
      check_recent(); //byte 1 contains the PAS level, that may be changed quite often. Better run only at system shutdown, due to limited possible write cycles to flash
    }//end CRC OK
-   else{ //search for right last XOR
-
-	   ui8_crc = 0;
-
-	   for (ui8_j = 0; ui8_j <= 12; ui8_j++)
-	   {
-	     if (ui8_j == 5) continue; // don't xor B5 (B7 in our case)
-	     ui8_crc ^= ui8_rx_buffer[ui8_j];
-	   }
-	   for (ui8_j = 0; ui8_j <= 50; ui8_j++)
-	   {
-	     if((ui8_crc ^ ui8_j) == ui8_rx_buffer [5]) ui8_last_XOR = ui8_j;
-	   }
-   }
    }// end EOT OK
-   else{
-	  //resyncronize the communication
-	       CLEAR_BIT(DMA1_Channel5->CCR, DMA_CCR_EN);
-		   DMA1_Channel5->CNDTR=2;
-		   SET_BIT(DMA1_Channel5->CCR, DMA_CCR_EN);
-
-		   if((ui8_rx_buffer[0]==0x32||ui8_rx_buffer[0]==0x37) && ui8_rx_buffer[1]==0x0E ){
-	  	   CLEAR_BIT(DMA1_Channel5->CCR, DMA_CCR_EN);
-	  	   DMA1_Channel5->CNDTR=13;
-	  	   SET_BIT(DMA1_Channel5->CCR, DMA_CCR_EN);
-		   }
-
-   }
  }
 
 //check if differences between initial values and recent values, store to emulated EEPROM if necessary
