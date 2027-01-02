@@ -118,9 +118,8 @@ if (!HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)) { ui8_moving_indication |= (1
 	  else if (ui32_battery_volts > (uint32_t) RS.battery_voltage_min) ui8_battery_soc = 3;     // empty
 	  else ui8_battery_soc = 1;                                                                  // below the cutoff
   }
-  //ui16_wheel_period_ms = (MS_U->Speed*RS.pulses_per_revolution)>>3; //for External speedsensor
-  ui16_wheel_period_ms= ((MS_U->Speed)*6*(ui8_gear_ratio/2)/500);
-  //ui16_wheel_period_ms= ((MS_U->Speed)*6*RS.gear_ratio/500); //*6 because 6 hall interrupts per revolution, /500 because of 500 kHz timer setting
+  // Wheel period in ms. Hall speed, the external speed sensor, and standstill all go through this.
+  ui16_wheel_period_ms = (uint16_t) get_wheeltime_ms();
   ui8_tx_buffer [0] =  65;
   // B1: battery level
   ui8_tx_buffer [1] = ui8_battery_soc;
