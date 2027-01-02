@@ -452,7 +452,7 @@ static void learn_fail(void) {
 }
 static int learn_abort(void) {
     return drive_fault || ui8_overcurrent || MS.int_Temperature>=CONTROLLER_TEMPERATURE_THRESHOLD || !HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)
-        || adcData[1] > ui16_throttle_offset+20;
+        || (RS_FLAG(SF_THROTTLE) && adcData[1] > ui16_throttle_offset+20);
 }
 static void learn_save(void);
 static void display_uart_restart(void);
@@ -729,6 +729,7 @@ int main(void)
 
 	//runtime settings: block written by the Android setup app, or the config.h values
 	settings_load();
+	RS.flags &= ~SF_THROTTLE;   // throttle is disconnected: ignore the input
     if (RS.ph_current_max > ION_PHASE_MAX) RS.ph_current_max=ION_PHASE_MAX;
     if (RS.fw_current_max>315) RS.fw_current_max=315;
     if (!RS.fw_erpm) RS.fw_erpm=10800;
@@ -951,7 +952,7 @@ int main(void)
 	// Keep the bridge inhibited after watchdog reset, even if a display reconnects.
 	if (ui8_watchdog_reset && !drive_fault) drive_fault = 1;
 	uint32_t idle = 0;
-	while (!drive_fault && idle < 800) {
+	while (RS_FLAG(SF_THROTTLE) && !drive_fault && idle < 800) {
 		HAL_IWDG_Refresh(&hiwdg);
 		if (!ui8_adc_regular_flag) continue;
 		ui8_adc_regular_flag = 0;
@@ -1171,7 +1172,11 @@ int main(void)
 		//autodetect started while the wheel still turned (a geared hub coasts ~10 s without load) let the current
 		//controller wind up against the spinning rotor and tripped the overcurrent protection. Before, the command was
 		//also dropped when the PWM was on (0 A after a failed calibration): every retry was ignored until power off.
+#if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
 		if(ui8_setup_cmd==1 && (SystemState!=Stop || MS.i_q_setpoint || ION.reset || learn_abort())) learn_fail();
+#else
+		if(ui8_setup_cmd==1 && (SystemState!=Stop || MS.i_q_setpoint || learn_abort())) learn_fail();
+#endif
         if(ui8_setup_cmd==1){
 			ui8_setup_cmd=0;
 			CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
@@ -1243,7 +1248,11 @@ int main(void)
 
 		// Do not accept any drive command while waiting for the reset ACK.
 		if (ui8_KV_detect_flag && learn_abort()) learn_fail();
+#if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
         if (ION.reset || drive_fault) {
+#else
+        if (drive_fault) {
+#endif
             if (drive_fault && adc_good) {
                 MS.Voltage=adcData[0];
                 MS.int_Temperature=25+(((i16_int_Temp_V25-(int32_t)adcData[7])*24)>>7);
@@ -2261,7 +2270,7 @@ static int valid_frame(const volatile uint16_t *f)
     unsigned v = f[0];
     return f[8]>=1300 && f[8]<=1690 && f[7]>=1200 && f[7]<=2200 &&
            v>=800 && v * (unsigned)CAL_V <= (unsigned)RS.battery_voltage_max + 8000u &&
-           (unsigned)(f[1]-f[9]+96)<=192 && (unsigned)(v-f[10]+96)<=192;
+           (!RS_FLAG(SF_THROTTLE) || (unsigned)(f[1]-f[9]+96)<=192) && (unsigned)(v-f[10]+96)<=192;
 }
 // TIM3 owns this DMA transfer. Never reuse an incomplete sequence.
 static void adc_scan(void)

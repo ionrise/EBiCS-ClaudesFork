@@ -21,7 +21,7 @@ def unpack(block, base, cal, sensorless):
         raise ValueError("Invalid controller limits")
     s = base.copy()
     p, i = struct.unpack_from("<ii", block, 188)
-    s["manual_current_pi"] = bool(p and i and not sensorless and s.get("display") == "IONRISE")
+    s["manual_current_pi"] = bool(p and i and not sensorless and s.get("display") in ("IONRISE", "KUNTENG"))
     if s["manual_current_pi"]:
         s.update(p_iq=str(p), p_id=str(p), i_iq=str(i), i_id=str(i))
     for key in ("throttle","torque_sensor","torque_on_ad1","dirdet","speed_from_wire","temp_from_wire"):

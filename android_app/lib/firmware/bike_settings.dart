@@ -312,7 +312,7 @@ class BikeSettings {
 
   /// Short-side ADC counts before the 17-count rail guard. The third phase is reconstructed, not sampled.
   int phaseTripMeasureCounts() {
-    final offset = display == 'IONRISE' && !sensorless ? 1006 : 1024;
+    final offset = (display == 'IONRISE' || display == 'KUNTENG') && !sensorless ? 1006 : 1024;
     final low = offset - 17;
     final high = 4095 - 17 - offset;
     return low < high ? low : high;

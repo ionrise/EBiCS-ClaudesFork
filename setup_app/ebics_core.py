@@ -401,7 +401,7 @@ def phase_trip_measure_counts(s, offsets=None):
                 counts = side
         return max(0, counts)
     # No measured offset yet. IONRISE Hall accepts offsets from 1006. Other builds start near the raw 1024-count bias.
-    offset = 1006 if s.get("display") == "IONRISE" and not s.get("sensorless") else 1024
+    offset = 1006 if hall_ion(s) else 1024
     return min(offset - 17, 4095 - 17 - offset)
 
 
@@ -439,7 +439,7 @@ def phase_trip_warning(s, offsets=None):
             f"at about {measurable:.3f} A.")
 
 def hall_ion(s):
-    return s.get("display") == "IONRISE" and not s.get("sensorless")
+    return s.get("display") in ("IONRISE", "KUNTENG") and not s.get("sensorless")
 
 def fw_counts(s, units):
     value = units(s.get("fw_current_a", 0) or 0)
@@ -502,9 +502,9 @@ def check_settings(s):
         cutoff, full, _ = battery_mv(s)
         if cutoff / cal_v > 4095 or full / cal_v > 4095:
             p.append("Battery voltage is outside the 12-bit ADC range for this voltage calibration.")
-        if s.get("display") == "IONRISE" and not s.get("sensorless"):
+        if hall_ion(s):
             if full < 20000:
-                p.append("IONRISE Hall needs a full charge voltage of at least 20 V.")
+                p.append("Hall 1.9 needs a full charge voltage of at least 20 V.")
     if not 50 <= int(s.get("fw_voltage_pct", 90)) <= 98:
         p.append("Field weakening voltage use must be 50 ... 98 %.")
     if s.get("manual_current_pi"):
@@ -518,7 +518,7 @@ def check_settings(s):
 
 
 def manual_pi(s):
-    return s.get("display") == "IONRISE" and not s.get("sensorless") and s.get("manual_current_pi")
+    return hall_ion(s) and s.get("manual_current_pi")
 
 
 def generate_config_h(s):
@@ -712,22 +712,22 @@ def build_firmware(settings, log=print, root=None):
     root can be a copy of the repository (Src, Inc, Drivers, Startup, make), used by build_variants.py."""
     root = Path(root or REPO)
     debug_dir, make_dir = root / "Debug", root / "make"
-    if settings["display"] == "IONRISE" and not settings.get("sensorless"):
+    if hall_ion(settings):
         target = root / "Inc" / "lishui_target.h"
         if not target.is_file() or not (root / "Src" / "ionrise_hall_main.inc").is_file():
-            log("ERROR: incomplete IONRISE Hall firmware. Update the whole repository.")
+            log("ERROR: incomplete Hall 1.9 firmware. Update the whole repository.")
             return False
         version = re.search(r"#define ION_HALL_VERSION 0x([0-9a-fA-F]{4})", target.read_text())
         if not version:
-            log("ERROR: missing IONRISE Hall firmware version.")
+            log("ERROR: missing Hall 1.9 firmware version.")
             return False
         number = int(version[1], 16)
-        log(f"IONRISE Hall {number >> 8}.{number & 255} build, configurable field weakening up to 30000 eRPM")
+        log(f"Hall {number >> 8}.{number & 255} build, configurable field weakening up to 30000 eRPM")
         if check_settings(settings):
             log("ERROR: " + " / ".join(check_settings(settings)))
             return False
         if (settings["timer_period"], settings["trigger_default"], cal_i_ma(settings["cal_i"])) != (2028, 2020, 38):
-            log("ERROR: IONRISE Hall bench timing requires period 2028, trigger 2020 and 38 mA/count.")
+            log("ERROR: Hall 1.9 bench timing requires period 2028, trigger 2020 and 38 mA/count.")
             return False
         if settings.get("speed_throttle") or settings.get("disable_dyn_adc"):
             log("ERROR: this board requires dynamic current sampling and current-mode throttle.")
@@ -1090,7 +1090,7 @@ def hall_directions_deg(snap):
 
 def phase_fault_text(fault, s):
     """Live view text for ui8_phase_fault (phase test of the startup melody)."""
-    hall = s.get("display") == "IONRISE" and not s.get("sensorless")
+    hall = hall_ion(s)
     if not hall and not int(s.get("melody_pct", 50) or 0):
         return "not tested (melody off)"
     if not fault:
