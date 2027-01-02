@@ -1,7 +1,8 @@
 #pragma once
 #include "config.h"
 // Keep the board-specific DMA, ADC ISR and control loop together.
-#if defined(DISPLAY_TYPE_IONRISE) && DISPLAY_TYPE == DISPLAY_TYPE_IONRISE && !defined(SENSORLESS) && !defined(NO_HYBRID)
+// Hall 1.9 runs with the IONRISE display and with a Kunteng LCD3 / LCD5 / LCD8.
+#if defined(DISPLAY_TYPE_KUNTENG) && (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE || DISPLAY_TYPE == DISPLAY_TYPE_KUNTENG) && !defined(SENSORLESS) && !defined(NO_HYBRID)
 #define ION_HALL_BOARD 1
 #define ION_HALL_VERSION 0x0109u
 #define HALL_DPWMMIN 1

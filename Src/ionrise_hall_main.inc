@@ -1171,7 +1171,11 @@ int main(void)
 		//autodetect started while the wheel still turned (a geared hub coasts ~10 s without load) let the current
 		//controller wind up against the spinning rotor and tripped the overcurrent protection. Before, the command was
 		//also dropped when the PWM was on (0 A after a failed calibration): every retry was ignored until power off.
+#if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
 		if(ui8_setup_cmd==1 && (SystemState!=Stop || MS.i_q_setpoint || ION.reset || learn_abort())) learn_fail();
+#else
+		if(ui8_setup_cmd==1 && (SystemState!=Stop || MS.i_q_setpoint || learn_abort())) learn_fail();
+#endif
         if(ui8_setup_cmd==1){
 			ui8_setup_cmd=0;
 			CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
@@ -1243,7 +1247,11 @@ int main(void)
 
 		// Do not accept any drive command while waiting for the reset ACK.
 		if (ui8_KV_detect_flag && learn_abort()) learn_fail();
+#if (DISPLAY_TYPE == DISPLAY_TYPE_IONRISE)
         if (ION.reset || drive_fault) {
+#else
+        if (drive_fault) {
+#endif
             if (drive_fault && adc_good) {
                 MS.Voltage=adcData[0];
                 MS.int_Temperature=25+(((i16_int_Temp_V25-(int32_t)adcData[7])*24)>>7);
