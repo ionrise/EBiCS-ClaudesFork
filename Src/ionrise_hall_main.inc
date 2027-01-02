@@ -3041,8 +3041,11 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 	static void autodetect_sweep(int8_t i8_dir, q31_t *dst, uint8_t ui8_progress_start) {
 		uint8_t ui8_idx;
 		uint16_t last=0;
+		uint8_t seen=0; // a missing Hall plug never produces an edge; that scan must finish
         for (i = 0; i < 1080; i++) {
-			if (learn_abort() || i-last>180) {
+			// Stall only after a Hall edge. Aborting at 180 steps with no edge stops the
+			// no-Hall scan before both sweeps finish, and the app then reports missing Halls.
+			if (learn_abort() || (seen && i-last>180)) {
 				CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
 				ui8_setup_halls_found = 0;
 				return;
@@ -3061,6 +3064,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 				ui8_idx = (uint8_t)((edge < 0 ? -edge : edge) - 1);
 				if (ui8_idx < 6) {
 					last=i;
+					seen=1;
                     dst[ui8_idx] = q31_rotorposition_absolute;
 					if (i8_dir > 0) ui8_setup_halls_found |= (1 << ui8_idx);
 					else ui8_setup_halls_found_bwd |= (1 << ui8_idx);
@@ -3127,8 +3131,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 			if (READ_BIT(TIM1->BDTR, TIM_BDTR_MOE) && !ui8_overcurrent && !ui8_phase_fault
 					&& !ui8_setup_halls_found && !ui8_setup_halls_found_bwd
 					&& ui32_hall_events == hall_start && (pins_start == 7 || pins_start == 0)
-					&& (GPIOA->IDR & 7) == pins_start && HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin))
+					&& (GPIOA->IDR & 7) == pins_start && HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)) {
 				ui8_setup_no_halls = 1;
+				ui8_setup_progress = 99; // both sweeps finished; the setup app requires this value
+			}
 		}
 
 detect_end:

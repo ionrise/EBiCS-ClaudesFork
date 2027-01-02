@@ -3148,8 +3148,10 @@ int main(void)
 			if (READ_BIT(TIM1->BDTR, TIM_BDTR_MOE) && !ui8_overcurrent && !ui8_phase_fault
 					&& !ui8_setup_halls_found && !ui8_setup_halls_found_bwd
 					&& ui32_hall_events == hall_start && (pins_start == 7 || pins_start == 0)
-					&& (GPIOA->IDR & 7) == pins_start && HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin))
+					&& (GPIOA->IDR & 7) == pins_start && HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)) {
 				ui8_setup_no_halls = 1;
+				ui8_setup_progress = 99;
+			}
 		}
 
 detect_end:

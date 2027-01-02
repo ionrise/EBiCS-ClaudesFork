@@ -39,6 +39,9 @@ class ControllerTests(unittest.TestCase):
                      brake_flag=0)
         clean["MS.i_q_setpoint"]=0
         self.assertTrue(cr.no_halls(clean))
+        self.assertTrue(cr.no_halls(dict(clean, ui8_setup_progress=74)))
+        self.assertFalse(cr.no_halls(dict(clean, ui8_setup_progress=10)))
+        self.assertFalse(cr.no_halls(dict(clean, ui8_setup_progress=73)))
         for key in clean:
             partial = clean.copy()
             del partial[key]

@@ -553,6 +553,102 @@ class _CalibrateStepState extends State<_CalibrateStep> {
     });
   }
 
+  bool _noHalls(Map<String, int> snap) {
+    final progress = snap['ui8_setup_progress'];
+    final finished = progress == 74 || progress == 99;
+    const zeros = [
+      'ui8_setup_halls_found', 'ui8_setup_halls_found_bwd', 'ui8_overcurrent', 'ui8_phase_fault',
+      'ui8_throttle_fault', 'ui8_oc_trips', 'ui8_pid_state', 'brake_flag', 'MS.i_q_setpoint',
+      'ui8_stall_limited',
+    ];
+    return snap['ui8_setup_state'] == 4 &&
+        finished &&
+        snap['ui8_setup_no_halls'] == 1 &&
+        zeros.every((k) => snap[k] == 0) &&
+        (snap['drive_fault'] ?? 0) != 5;
+  }
+
+  /// Both Hall sweeps finished with no edges. Measure the motor, then install sensorless firmware.
+  Future<void> _installSensorless() async {
+    final app = AppScope.read(context);
+    final c = app.controller;
+    _set('No Hall edges. Measuring sensorless motor parameters ...', Tone.busy, '');
+    await Future<void>.delayed(const Duration(seconds: 2));
+    Map<String, int>? fresh;
+    try {
+      fresh = await c.snapshot();
+    } catch (_) {}
+    if (fresh == null || !_noHalls(fresh)) {
+      _set('Check motor inputs. Automatic installation cancelled.', Tone.bad,
+          'The controller no longer reports a finished scan with no Hall edges.');
+      if (mounted) setState(() => _running = false);
+      return;
+    }
+    final candidate = app.settings.copy();
+    candidate['sensorless'] = true;
+    String? error;
+    Map<String, int>? res;
+    try {
+      _set('Installing the measuring firmware ...', Tone.busy, '');
+      await c.installMeasuring(candidate, (step, p) => _set('Installing the measuring firmware ...', Tone.busy, step));
+      await Future<void>.delayed(const Duration(seconds: 3));
+      _set('Measuring ...', Tone.busy, 'The motor hums, then turns for a few seconds.');
+      await c.startMeasuring();
+      final t0 = DateTime.now();
+      while (DateTime.now().difference(t0).inSeconds < 40) {
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        Map<String, int>? snap;
+        try {
+          snap = await c.snapshot();
+        } catch (_) {}
+        if (snap == null) continue;
+        final st = snap['ui8_pid_state'] ?? 0;
+        if (st == 4) {
+          res = snap;
+          break;
+        }
+        if (st == 5) {
+          error = 'The measurement failed: brake pressed, over current, motor not connected, or the rotor did not follow the field.';
+          break;
+        }
+      }
+      if (res == null && error == null) error = 'No result after 40 s.';
+      if (res != null) {
+        final values = [res['i32_pid_obs_r'], res['i32_pid_obs_l'], res['i32_pid_obs_flux'],
+            res['i32_pid_r_mohm'], res['i32_pid_l_uh'], res['i32_pid_flux_uwb']];
+        if (values.any((v) => v == null || v <= 0) ||
+            [res['i32_pid_obs_r'], res['i32_pid_obs_l'], res['i32_pid_obs_flux']].any((v) => (v ?? 0) > 32767)) {
+          error = 'Invalid measurement or controller fault';
+          res = null;
+        }
+      }
+    } catch (e) {
+      error = '$e';
+    }
+    if (res == null || error != null) {
+      _set(error ?? 'Motor learning stopped.', Tone.bad, 'Do not ride. Go back and install the learning firmware again.');
+      if (mounted) setState(() => _running = false);
+      return;
+    }
+    int at1(int? v) => (v ?? 0) < 1 ? 1 : v!;
+    candidate['resistance'] = '${at1(res['i32_pid_obs_r'])}';
+    candidate['inductance'] = '${at1(res['i32_pid_obs_l'])}';
+    candidate['flux_linkage'] = '${at1(res['i32_pid_obs_flux'])}';
+    try {
+      _set('Installing sensorless firmware with measured motor values ...', Tone.busy, '');
+      await c.install(candidate, (step, p) => _set('Installing sensorless firmware ...', Tone.busy, step));
+      app.save(candidate);
+      widget.host.markSettingsChanged();
+      _set('Sensorless firmware installed.', Tone.ok,
+          'Resistance ${res['i32_pid_r_mohm']} mOhm, inductance ${res['i32_pid_l_uh']} uH, flux linkage '
+          '${((res['i32_pid_flux_uwb'] ?? 0) / 1000).toStringAsFixed(2)} mWb.');
+      widget.host.setDone(true);
+    } catch (e) {
+      _set('Final installation failed. Reinstall from the previous step.', Tone.bad, '$e');
+    }
+    if (mounted) setState(() => _running = false);
+  }
+
   /// Sensorless: install the measuring firmware, measure, save the values, install the normal firmware again.
   Future<void> _measure() async {
     final app = AppScope.read(context);
@@ -693,6 +789,11 @@ class _CalibrateStepState extends State<_CalibrateStep> {
             'The wheel speeds up to full speed. This can take a few minutes. Keep clear of the wheel.');
         setState(() => _progress = prog / 100);
       case 4:
+        if (_noHalls(snap)) {
+          setState(() => _running = true);
+          await _installSensorless();
+          return;
+        }
         final found = snap['ui8_setup_halls_found'] ?? 0;
         final n = List.generate(6, (i) => (found >> i) & 1).reduce((a, b) => a + b);
         _set('Calibration failed: not all hall sensor positions were found.', Tone.bad,
