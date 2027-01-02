@@ -110,8 +110,13 @@ def learn_reason(s):
         return "Motor stall detected"
     return ""
 
+def scan_finished(progress):
+    # Generic Hall firmware ends the second sweep at 99. IONRISE Hall ends it at 74.
+    # A finished no-Hall scan also publishes 99.
+    return progress in (74, 99)
+
 def no_halls(s):
-    return (not learn_reason(s) and s.get("ui8_setup_state")==4 and s.get("ui8_setup_progress")==99
+    return (not learn_reason(s) and s.get("ui8_setup_state")==4 and scan_finished(s.get("ui8_setup_progress"))
             and s.get("ui8_setup_no_halls")==1 and all(s.get(k)==0 for k in (
                 "ui8_setup_halls_found","ui8_setup_halls_found_bwd","ui8_overcurrent",
                 "ui8_phase_fault","ui8_throttle_fault","ui8_oc_trips","ui8_pid_state",

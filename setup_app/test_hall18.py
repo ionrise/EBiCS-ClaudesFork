@@ -74,6 +74,13 @@ int main(void){
             self.assertTrue(rows[-1]["cause"])
             self.assertTrue(all(not r["cause"] for r in rows[:-1]))
 
+    def test_no_hall_scan_finishes(self):
+        src=(ROOT/"Src/ionrise_hall_main.inc").read_text("latin1")
+        sweep=src[src.index("static void autodetect_sweep"):src.index("void autodetect()")]
+        self.assertIn("seen && i-last>180", sweep)
+        self.assertNotIn("learn_abort() || i-last>180", sweep)
+        self.assertIn("ui8_setup_progress = 99", src)
+
     def test_learning_faults(self):
         import controller_read as cr
         snap=dict(ui8_setup_state=4,ui8_setup_progress=99,ui8_setup_no_halls=1,
@@ -81,6 +88,8 @@ int main(void){
                   ui8_phase_fault=0,ui8_throttle_fault=0,ui8_oc_trips=0,ui8_pid_state=0,brake_flag=0,
                   **{"MS.i_q_setpoint":0})
         self.assertTrue(cr.no_halls(snap))
+        self.assertTrue(cr.no_halls(dict(snap, ui8_setup_progress=74)))
+        self.assertFalse(cr.no_halls(dict(snap, ui8_setup_progress=10)))
         snap["drive_fault"]=5
         self.assertFalse(cr.no_halls(snap))
         self.assertIn("STOP",cr.learn_reason(snap))

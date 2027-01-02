@@ -241,8 +241,11 @@ class Controller extends ChangeNotifier {
   // ------------------------------------------------------------------ live data / setup mailbox
 
   static const liveVars = <String, String>{
-    'ui32_setup_magic': 'u32', 'ui8_setup_state': 'u8', 'ui8_setup_cmd': 'u8', 'ui8_setup_progress': 'u8', 'ui8_setup_halls_found': 'u8',
+    'ui32_setup_magic': 'u32', 'ui8_setup_state': 'u8', 'ui8_setup_cmd': 'u8', 'ui8_setup_progress': 'u8',
+    'ui8_setup_halls_found': 'u8', 'ui8_setup_halls_found_bwd': 'u8', 'ui8_setup_no_halls': 'u8',
+    'drive_fault': 'u8',
     'ui8_hall_calibrated': 'u8', 'ui32_hall_events': 'u32', 'ui32_pas_events': 'u32', 'brake_flag': 'u8',
+    'ui8_overcurrent': 'u8', 'ui8_oc_trips': 'u8', 'ui8_throttle_fault': 'u8', 'ui8_stall_limited': 'u8',
     'ui16_throttle': 'u16', 'ui16_throttle_offset': 'u16', 'uint16_full_rotation_counter': 'u16',
     'i16_hall_order': 'i16', 'ui32_KV': 'i16', 'ui8_watchdog_reset': 'u8', 'ui16_motor_temp_adc': 'u16',
     'ui8_sensorless_running': 'u8', 'ui8_settings_source': 'u8', 'ui8_motor_temp_sensor_ok': 'u8',
