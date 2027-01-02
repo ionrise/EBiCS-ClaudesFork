@@ -452,7 +452,7 @@ static void learn_fail(void) {
 }
 static int learn_abort(void) {
     return drive_fault || ui8_overcurrent || MS.int_Temperature>=CONTROLLER_TEMPERATURE_THRESHOLD || !HAL_GPIO_ReadPin(Brake_GPIO_Port, Brake_Pin)
-        || adcData[1] > ui16_throttle_offset+20;
+        || (RS_FLAG(SF_THROTTLE) && adcData[1] > ui16_throttle_offset+20);
 }
 static void learn_save(void);
 static void display_uart_restart(void);
@@ -729,6 +729,7 @@ int main(void)
 
 	//runtime settings: block written by the Android setup app, or the config.h values
 	settings_load();
+	RS.flags &= ~SF_THROTTLE;   // throttle is disconnected: ignore the input
     if (RS.ph_current_max > ION_PHASE_MAX) RS.ph_current_max=ION_PHASE_MAX;
     if (RS.fw_current_max>315) RS.fw_current_max=315;
     if (!RS.fw_erpm) RS.fw_erpm=10800;
@@ -951,7 +952,7 @@ int main(void)
 	// Keep the bridge inhibited after watchdog reset, even if a display reconnects.
 	if (ui8_watchdog_reset && !drive_fault) drive_fault = 1;
 	uint32_t idle = 0;
-	while (!drive_fault && idle < 800) {
+	while (RS_FLAG(SF_THROTTLE) && !drive_fault && idle < 800) {
 		HAL_IWDG_Refresh(&hiwdg);
 		if (!ui8_adc_regular_flag) continue;
 		ui8_adc_regular_flag = 0;
@@ -2269,7 +2270,7 @@ static int valid_frame(const volatile uint16_t *f)
     unsigned v = f[0];
     return f[8]>=1300 && f[8]<=1690 && f[7]>=1200 && f[7]<=2200 &&
            v>=800 && v * (unsigned)CAL_V <= (unsigned)RS.battery_voltage_max + 8000u &&
-           (unsigned)(f[1]-f[9]+96)<=192 && (unsigned)(v-f[10]+96)<=192;
+           (!RS_FLAG(SF_THROTTLE) || (unsigned)(f[1]-f[9]+96)<=192) && (unsigned)(v-f[10]+96)<=192;
 }
 // TIM3 owns this DMA transfer. Never reuse an incomplete sequence.
 static void adc_scan(void)
